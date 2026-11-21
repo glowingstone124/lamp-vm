@@ -11,6 +11,11 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(LAMPVM_SOURCES
+    ${LAMPVM_ROOT}/src/async/async_base.c
+    ${LAMPVM_ROOT}/src/async/async_poll.c
+    ${LAMPVM_ROOT}/src/async/async_kqueue.c
+    ${LAMPVM_ROOT}/src/async/async_uring.c
+    ${LAMPVM_ROOT}/src/async/async_iocp.c
     ${LAMPVM_ROOT}/src/vm.c
     ${LAMPVM_ROOT}/src/debug_api.c
     ${LAMPVM_ROOT}/src/engines/engine.c
@@ -28,6 +33,8 @@ set(LAMPVM_SOURCES
     ${LAMPVM_ROOT}/src/engines/jit/arm64/arm64_ops.c
     ${LAMPVM_ROOT}/src/engines/jit/arm64/memory_arm64.c
     ${LAMPVM_ROOT}/src/engines/jit/x86_64/codegen_x86_64.c
+    ${LAMPVM_ROOT}/src/engines/jit/x86_64/x86_64_emitter.c
+    ${LAMPVM_ROOT}/src/engines/jit/x86_64/x86_64_ops.c
     ${LAMPVM_ROOT}/src/engines/jit/x86_64/memory_x86_64.c
     ${LAMPVM_ROOT}/src/runtime_stats.c
     ${LAMPVM_ROOT}/src/debug.c
@@ -92,6 +99,8 @@ endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(lampvm_core PRIVATE Threads::Threads)
+include(${LAMPVM_ROOT}/cmake/Gpu2D.cmake)
+lampvm_add_gpu_2d(lampvm_core ${LAMPVM_ROOT})
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(lampvm_core PRIVATE m)

@@ -234,7 +234,7 @@ void vm_engine_execute_decoded(VM *vm,
         case OP_LOAD: {
             const vm_addr_t addr = cpu->regs[rs1] + imm;
             cpu->regs[rd] = (uint32_t) vm_read8_cpu(vm, cpu, addr);
-            vm_engine_update_zf_sf(vm, cpu->regs[rd],cpu);
+            vm_engine_update_logic_flags(vm, cpu->regs[rd],cpu);
             break;
         }
         case OP_LOAD16: {
@@ -270,7 +270,7 @@ void vm_engine_execute_decoded(VM *vm,
         case OP_LOADX: {
             const vm_addr_t addr = cpu->regs[rs1] + cpu->regs[rs2] + imm;
             cpu->regs[rd] = (uint32_t)vm_read8_cpu(vm, cpu, addr);
-            vm_engine_update_zf_sf(vm, cpu->regs[rd], cpu);
+            vm_engine_update_logic_flags(vm, cpu->regs[rd], cpu);
             break;
         }
         case OP_LOADX16: {
@@ -363,10 +363,7 @@ void vm_engine_execute_decoded(VM *vm,
             const uint32_t src = (uint32_t) cpu->regs[rs1];
             const uint32_t count = (uint32_t) imm;
 
-            for (uint32_t i = 0; i < count; i++) {
-                uint8_t v = vm_read8_cpu(vm, cpu, src + i);
-                vm_write8_cpu(vm, cpu, dest + i, v);
-            }
+            vm_copy_bytes_cpu(vm, cpu, dest, src, count);
             break;
         }
         case OP_IN: {
@@ -638,7 +635,7 @@ void vm_engine_execute_decoded(VM *vm,
         }
         case OP_SAR: {
             uint32_t sh = (uint32_t)cpu->regs[rs2] & 31u;
-            cpu->regs[rd] = cpu->regs[rs1] >> sh;
+            cpu->regs[rd] = vm_engine_sar32(cpu->regs[rs1], sh);
             vm_engine_update_logic_flags(vm, cpu->regs[rd],cpu);
             break;
         }
@@ -706,25 +703,25 @@ void vm_engine_execute_decoded(VM *vm,
             break;
         }
         case OP_RJG: {
-            if (!(cpu->flags & FLAG_ZF) && ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF))) {
+            if (!(cpu->flags & FLAG_ZF) && vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, imm);
             }
             break;
         }
         case OP_RJGE: {
-            if ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF)) {
+            if (vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, imm);
             }
             break;
         }
         case OP_RJL: {
-            if ((cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF)) {
+            if (!vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, imm);
             }
             break;
         }
         case OP_RJLE: {
-            if ((cpu->flags & FLAG_ZF) || (cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF)) {
+            if ((cpu->flags & FLAG_ZF) || !vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, imm);
             }
             break;
@@ -742,25 +739,25 @@ void vm_engine_execute_decoded(VM *vm,
             break;
         }
         case OP_JG: {
-            if (!(cpu->flags & FLAG_ZF) && ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF))) {
+            if (!(cpu->flags & FLAG_ZF) && vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)(vm_addr_t)imm;
             }
             break;
         }
         case OP_JGE: {
-            if ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF)) {
+            if (vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)(vm_addr_t)imm;
             }
             break;
         }
         case OP_JL: {
-            if ((cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF)) {
+            if (!vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)(vm_addr_t)imm;
             }
             break;
         }
         case OP_JLE: {
-            if ((cpu->flags & FLAG_ZF) || (cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF)) {
+            if ((cpu->flags & FLAG_ZF) || !vm_engine_flags_sf_eq_of(cpu->flags)) {
                 cpu->ip = (size_t)(vm_addr_t)imm;
             }
             break;

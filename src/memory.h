@@ -29,6 +29,11 @@ uint32_t vm_fetch64_exec(VM *vm, vm_addr_t addr, uint64_t *out_inst);
 void vm_ram_enable_write_tracking(VM *vm);
 uint64_t vm_ram_page_generation_acquire(const VM *vm, uint32_t pa);
 void vm_ram_mark_written(VM *vm, uint32_t pa, size_t size);
+void vm_ram_mark_code_page(VM *vm, uint32_t pa);
+int vm_ram_is_code_page(const VM *vm, uint32_t pa);
+uint64_t vm_ram_code_write_epoch_acquire(const VM *vm);
+void vm_copy_bytes_cpu(VM *vm, VCPU *cpu, vm_addr_t dst, vm_addr_t src,
+                       uint32_t count);
 uint32_t vm_atomic_load32_acquire_cpu(VM *vm, VCPU *cpu, vm_addr_t addr);
 void vm_atomic_store32_release_cpu(VM *vm, VCPU *cpu, vm_addr_t addr, uint32_t value);
 uint32_t vm_atomic_exchange32_seqcst_cpu(VM *vm, VCPU *cpu, vm_addr_t addr, uint32_t value);
@@ -56,10 +61,6 @@ static inline int fb_byte_index(VM *vm, vm_addr_t addr, size_t *out_index) {
     const size_t fb_base = FB_BASE(vm->memory_size);
     if (addr >= fb_base && addr < fb_base + FB_SIZE) {
         *out_index = (size_t)(addr - fb_base);
-        return 1;
-    }
-    if (addr >= FB_LEGACY_BASE && addr < FB_LEGACY_BASE + FB_SIZE) {
-        *out_index = (size_t)(addr - FB_LEGACY_BASE);
         return 1;
     }
     return 0;

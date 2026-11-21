@@ -2,6 +2,7 @@
 #define LAMPVM_DEVICE_ABI_H
 
 #include <stdint.h>
+#include "gpu_matrix.h"
 
 /* Project-local PCI IDs. */
 #define LAMP_PCI_VENDOR_ID 0x1DB7u
@@ -39,7 +40,32 @@ enum {
     LAMP_GPU_REG_IRQ_ACK = 0x050u,
     LAMP_GPU_REG_CURSOR_X = 0x054u,
     LAMP_GPU_REG_CURSOR_Y = 0x058u,
-    LAMP_GPU_REG_CURSOR_CTRL = 0x05Cu
+    LAMP_GPU_REG_CURSOR_CTRL = 0x05Cu,
+    LAMP_GPU_REG_RECT_X = 0x060u,
+    LAMP_GPU_REG_RECT_Y = 0x064u,
+    LAMP_GPU_REG_RECT_W = 0x068u,
+    LAMP_GPU_REG_RECT_H = 0x06Cu,
+    LAMP_GPU_REG_RECT_COLOR = 0x070u,
+    /* 2D commands target one fixed-size framebuffer surface in BAR1. RECT_X/Y
+     * are the destination (or line start); SRC_X/Y are the copy source (or
+     * line end). */
+    LAMP_GPU_REG_2D_DST_OFFSET = 0x074u,
+    LAMP_GPU_REG_2D_SRC_X = 0x078u,
+    LAMP_GPU_REG_2D_SRC_Y = 0x07Cu,
+
+    /* Indexed command interface. Write OPCODE and up to eight arguments,
+     * then write a nonzero value to CMD_SUBMIT. CMD_RESULT is synchronous. */
+    LAMP_GPU_REG_CMD_OPCODE = 0x080u,
+    LAMP_GPU_REG_CMD_ARG0 = 0x084u,
+    LAMP_GPU_REG_CMD_ARG1 = 0x088u,
+    LAMP_GPU_REG_CMD_ARG2 = 0x08Cu,
+    LAMP_GPU_REG_CMD_ARG3 = 0x090u,
+    LAMP_GPU_REG_CMD_ARG4 = 0x094u,
+    LAMP_GPU_REG_CMD_ARG5 = 0x098u,
+    LAMP_GPU_REG_CMD_ARG6 = 0x09Cu,
+    LAMP_GPU_REG_CMD_ARG7 = 0x0A0u,
+    LAMP_GPU_REG_CMD_SUBMIT = 0x0A4u,
+    LAMP_GPU_REG_CMD_RESULT = 0x0A8u
 };
 
 #define LAMP_GPU_CAP_DAMAGE (1u << 0)
@@ -47,6 +73,16 @@ enum {
 #define LAMP_GPU_CAP_MSI (1u << 2)
 #define LAMP_GPU_CAP_SHADOW_SCANOUT (1u << 3)
 #define LAMP_GPU_CAP_CURSOR (1u << 4)
+#define LAMP_GPU_CAP_2D_FILL (1u << 5)
+#define LAMP_GPU_CAP_2D_COPY (1u << 6)
+#define LAMP_GPU_CAP_2D_LINE (1u << 7)
+#define LAMP_GPU_CAP_COMMAND_TABLE (1u << 8)
+#define LAMP_GPU_CAP_RGB565_BLIT (1u << 11)
+#define LAMP_GPU_CAP_MATRIX_F32 (1u << 12)
+/* Backends advertise these only after registering the corresponding command
+ * handlers. The base software device does not claim 3D support. */
+#define LAMP_GPU_CAP_3D (1u << 9)
+#define LAMP_GPU_CAP_PLATFORM_3D (1u << 10)
 
 #define LAMP_GPU_STATUS_READY (1u << 0)
 #define LAMP_GPU_STATUS_ENABLED (1u << 1)
@@ -59,6 +95,41 @@ enum {
 #define LAMP_GPU_CMD_PAGE_FLIP (1u << 3)
 #define LAMP_GPU_CMD_RESET (1u << 4)
 #define LAMP_GPU_CMD_CURSOR_UPDATE (1u << 5)
+#define LAMP_GPU_CMD_FILL_RECT (1u << 6)
+#define LAMP_GPU_CMD_COPY_RECT (1u << 7)
+#define LAMP_GPU_CMD_DRAW_LINE (1u << 8)
+
+/* O(1) indexed command space. 0x01..0x3f belongs to the portable core/2D
+ * ABI, 0x40..0x7f is reserved for future portable 3D commands, and
+ * 0x80..0xff is available to concrete host backends (Metal/Vulkan/D3D, etc.). */
+#define LAMP_GPU_OPCODE_NOP 0x00u
+#define LAMP_GPU_OPCODE_2D_FILL_RECT 0x01u
+#define LAMP_GPU_OPCODE_2D_COPY_RECT 0x02u
+#define LAMP_GPU_OPCODE_2D_DRAW_LINE 0x03u
+/* [dst_offset, x, y, width, height, source_iova, source_width, source_height].
+ * Packed RGB565LE, nearest-neighbor scaling, synchronous IOMMU read. */
+#define LAMP_GPU_OPCODE_RGB565_BLIT 0x04u
+/* [pipeline, m, n, k, A_iova, B_iova, C_iova, invocation_limit].
+ * Zero limit covers the full matrix. See gpu_matrix.h. */
+#define LAMP_GPU_OPCODE_MATRIX_DISPATCH 0x05u
+#define LAMP_GPU_OPCODE_CORE_FIRST 0x01u
+#define LAMP_GPU_OPCODE_CORE_LAST 0x3Fu
+#define LAMP_GPU_OPCODE_3D_FIRST 0x40u
+#define LAMP_GPU_OPCODE_3D_LAST 0x7Fu
+#define LAMP_GPU_OPCODE_PLATFORM_FIRST 0x80u
+#define LAMP_GPU_OPCODE_PLATFORM_LAST 0xFFu
+#define LAMP_GPU_OPCODE_COUNT 256u
+#define LAMP_GPU_COMMAND_ARG_COUNT 8u
+
+#define LAMP_GPU_CMD_RESULT_OK 0u
+#define LAMP_GPU_CMD_RESULT_BAD_OPCODE 1u
+#define LAMP_GPU_CMD_RESULT_BAD_ARGS 2u
+#define LAMP_GPU_CMD_RESULT_BACKEND_ERROR 3u
+
+/* Indexed 2D argument layouts:
+ * FILL_RECT: [dst_offset, x, y, width, height, color]
+ * COPY_RECT: [dst_offset, src_x, src_y, dst_x, dst_y, width, height]
+ * DRAW_LINE: [dst_offset, x0, y0, x1, y1, color] */
 
 #define LAMP_GPU_CURSOR_VISIBLE (1u << 0)
 #define LAMP_GPU_CURSOR_BUTTONS_SHIFT 8u

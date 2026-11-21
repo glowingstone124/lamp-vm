@@ -27,10 +27,50 @@ uint64_t vm_ram_page_generation_acquire(const VM *vm, uint32_t pa) {
                                 memory_order_acquire);
 }
 
+void vm_ram_mark_code_page(VM *vm, uint32_t pa) {
+    const size_t page = (size_t)pa >> VM_RAM_PAGE_SHIFT;
+    unsigned char mask;
+    unsigned char old_bits;
+    if (!vm || !vm->ram_code_pages || page >= vm->ram_page_count) {
+        return;
+    }
+    mask = (unsigned char)(1u << (page & 7u));
+    if ((atomic_load_explicit(&vm->ram_code_pages[page >> 3u],
+                              memory_order_relaxed) & mask) != 0u) {
+        return;
+    }
+    old_bits = atomic_fetch_or_explicit(&vm->ram_code_pages[page >> 3u],
+                                        mask,
+                                        memory_order_seq_cst);
+    if ((old_bits & mask) == 0u) {
+        atomic_fetch_add_explicit(&vm->jit_code_write_epoch, 1u,
+                                  memory_order_release);
+    }
+}
+
+int vm_ram_is_code_page(const VM *vm, uint32_t pa) {
+    const size_t page = (size_t)pa >> VM_RAM_PAGE_SHIFT;
+    if (!vm || !vm->ram_code_pages || page >= vm->ram_page_count) {
+        return 1;
+    }
+    return (atomic_load_explicit(&vm->ram_code_pages[page >> 3u],
+                                 memory_order_relaxed) &
+            (unsigned char)(1u << (page & 7u))) != 0u;
+}
+
+uint64_t vm_ram_code_write_epoch_acquire(const VM *vm) {
+    if (!vm) {
+        return 0u;
+    }
+    return atomic_load_explicit(&vm->jit_code_write_epoch,
+                                memory_order_acquire);
+}
+
 void vm_ram_mark_written(VM *vm, uint32_t pa, size_t size) {
     size_t first_page;
     size_t last_page;
     size_t last_byte;
+    int touched_code = 0;
     if (!vm || size == 0u || !vm->ram_page_generations ||
         !atomic_load_explicit(&vm->ram_write_tracking_active,
                               memory_order_acquire) ||
@@ -42,6 +82,16 @@ void vm_ram_mark_written(VM *vm, uint32_t pa, size_t size) {
     last_page = last_byte >> VM_RAM_PAGE_SHIFT;
     for (size_t page = first_page; page <= last_page; page++) {
         atomic_fetch_add_explicit(&vm->ram_page_generations[page], 1u,
+                                  memory_order_release);
+        if (vm->ram_code_pages &&
+            (atomic_load_explicit(&vm->ram_code_pages[page >> 3u],
+                                  memory_order_relaxed) &
+             (unsigned char)(1u << (page & 7u))) != 0u) {
+            touched_code = 1;
+        }
+    }
+    if (touched_code) {
+        atomic_fetch_add_explicit(&vm->jit_code_write_epoch, 1u,
                                   memory_order_release);
     }
 }
@@ -456,6 +506,47 @@ void vm_write8_cpu(VM *vm, VCPU *cpu, vm_addr_t addr, uint8_t value) {
 
 void vm_write8(VM *vm, vm_addr_t addr, uint8_t value) {
     vm_write8_cpu(vm, vm_current_cpu(vm), addr, value);
+}
+
+static int vm_copy_ram_span(VM *vm, VCPU *cpu, vm_addr_t dst, vm_addr_t src,
+                            uint32_t count) {
+    uint32_t src_pa, dst_pa;
+    if (!vm_mmu_translate_access_cpu(vm, cpu, src, VM_MMU_ACC_READ, &src_pa) ||
+        !in_ram(vm, src_pa, count) || vm_mmio_page_mapped(vm, src_pa) ||
+        !vm_mmu_translate_access_cpu(vm, cpu, dst, VM_MMU_ACC_WRITE, &dst_pa) ||
+        !in_ram(vm, dst_pa, count) || vm_mmio_page_mapped(vm, dst_pa)) {
+        return 0;
+    }
+
+    /* The ISA copies forward even when different virtual pages alias the
+     * same backing page. Use the byte path for physically overlapping spans. */
+    if ((dst_pa >= src_pa ? dst_pa - src_pa : src_pa - dst_pa) < count) {
+        return 0;
+    }
+    memcpy(vm->memory + dst_pa, vm->memory + src_pa, count);
+    vm_ram_mark_written(vm, dst_pa, count);
+    return 1;
+}
+
+void vm_copy_bytes_cpu(VM *vm, VCPU *cpu, vm_addr_t dst, vm_addr_t src,
+                       uint32_t count) {
+    while (count != 0u) {
+        const uint32_t src_left = VM_RAM_PAGE_SIZE - (src & VM_RAM_PAGE_MASK);
+        const uint32_t dst_left = VM_RAM_PAGE_SIZE - (dst & VM_RAM_PAGE_MASK);
+        uint32_t span = src_left < dst_left ? src_left : dst_left;
+        if (span > count) {
+            span = count;
+        }
+        if (!vm_copy_ram_span(vm, cpu, dst, src, span)) {
+            for (uint32_t i = 0u; i < span; i++) {
+                uint8_t byte = vm_read8_cpu(vm, cpu, src + i);
+                vm_write8_cpu(vm, cpu, dst + i, byte);
+            }
+        }
+        src += span;
+        dst += span;
+        count -= span;
+    }
 }
 
 void vm_write32_cpu(VM *vm, VCPU *cpu, vm_addr_t addr, uint32_t value) {

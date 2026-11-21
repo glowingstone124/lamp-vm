@@ -20,5 +20,7 @@ cmake-build-debug/
 /coremark/
 /busybox-*/
 /busybox-*.tar.*
+/bash-*/
+/bash-*.tar.*
 /dist/
 /docs/talk-kotlin-lampvm-debugger.md

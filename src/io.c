@@ -2,6 +2,8 @@
 #include "io.h"
 #include "io_devices/disk/disk.h"
 #include "interrupt.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -730,8 +732,25 @@ void accept_io(VM *vm, const int addr, const int value) {
         if (vm->serial_capture_enabled) {
             (void)vm_serial_tx_enqueue(vm, c);
         } else {
+            /* Never block a vCPU on host stdout backpressure: make the
+             * descriptor non-blocking once and drop bytes when the host
+             * side cannot accept them. Dropped bytes are counted in
+             * serial_tx_dropped for observability. */
+            static int stdout_nonblock = 0;
+            if (!stdout_nonblock) {
+                int flags = fcntl(STDOUT_FILENO, F_GETFL, 0);
+                if (flags >= 0) {
+                    (void)fcntl(STDOUT_FILENO, F_SETFL,
+                                flags | O_NONBLOCK);
+                }
+                stdout_nonblock = 1;
+            }
             const ssize_t written = write(STDOUT_FILENO, &c, 1);
-            (void)written;
+            if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                vm->serial_tx_dropped++;
+            } else {
+                (void)written;
+            }
         }
         vm->io[SCREEN] = value;
         break;

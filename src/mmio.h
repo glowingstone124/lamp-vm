@@ -6,15 +6,13 @@
 #define VM_MMIO_H
 #include "vm.h"
 
-static inline MMIO_Device *find_mmio(VM *vm, uint32_t addr) {
-    static _Thread_local VM *cached_vm;
-    static _Thread_local MMIO_Device *cached_dev;
-    static _Thread_local uint32_t cached_start;
-    static _Thread_local uint32_t cached_end;
+MMIO_Device *vm_find_mmio_slow(VM *vm, uint32_t addr);
 
+static inline int vm_mmio_page_mapped(VM *vm, uint32_t addr) {
     /* Plain RAM is overwhelmingly the common case. Reject it before touching
-     * the TLS-backed MMIO cache; TLS access is comparatively expensive on
-     * platforms whose ABI resolves thread-local addresses out of line. */
+     * the out-of-line TLS-backed MMIO cache. Keeping the TLS variables out of
+     * this function also prevents the compiler from resolving them eagerly on
+     * a plain-RAM access. */
     if (vm->mmio_page_map_ready != 0u) {
         const uint32_t page = addr >> VM_MMIO_PAGE_SHIFT;
         const uint8_t mask = (uint8_t)(1u << (page & 7u));
@@ -22,7 +20,7 @@ static inline MMIO_Device *find_mmio(VM *vm, uint32_t addr) {
             atomic_load_explicit(&vm->mmio_page_map[page >> 3u],
                                  memory_order_relaxed);
         if ((page_bits & mask) == 0u) {
-            return NULL;
+            return 0;
         }
         /* A dynamically relocated BAR publishes its range before setting the
          * page bit with release ordering. Keep the overwhelmingly common RAM
@@ -30,28 +28,36 @@ static inline MMIO_Device *find_mmio(VM *vm, uint32_t addr) {
          * hit before inspecting device descriptors. */
         atomic_thread_fence(memory_order_acquire);
     }
+    return 1;
+}
 
-    if (vm == cached_vm && cached_dev &&
-        cached_dev->start == cached_start && cached_dev->end == cached_end &&
-        addr >= cached_start && addr <= cached_end) {
-        return cached_dev;
-    }
+static inline MMIO_Device *find_mmio(VM *vm, uint32_t addr) {
+    const uint32_t page = addr >> VM_MMIO_PAGE_SHIFT;
+    uintptr_t table_bits;
+    uintptr_t device_bits;
+    MMIO_Device *dev;
 
-    for (int i = 0; i < vm->mmio_count; i++) {
-        MMIO_Device *dev = vm->mmio_devices[i];
-        if (addr >= dev->start && addr <= dev->end) {
-            cached_vm = vm;
-            cached_dev = dev;
-            cached_start = dev->start;
-            cached_end = dev->end;
-            return dev;
-        }
+    if (!vm_mmio_page_mapped(vm, addr)) {
+        return NULL;
     }
-    cached_vm = vm;
-    cached_dev = NULL;
-    cached_start = 0;
-    cached_end = 0;
-    return NULL;
+    table_bits = atomic_load_explicit(
+        &vm->mmio_page_tables[page >> VM_MMIO_RADIX_BITS],
+        memory_order_acquire);
+    if (table_bits == 0u) {
+        return vm_find_mmio_slow(vm, addr);
+    }
+    device_bits = atomic_load_explicit(
+        &((VM_MmioPageTable *)table_bits)->devices[page & VM_MMIO_RADIX_MASK],
+        memory_order_acquire);
+    if (device_bits == 0u || device_bits == VM_MMIO_PAGE_COLLISION) {
+        return vm_find_mmio_slow(vm, addr);
+    }
+    dev = (MMIO_Device *)device_bits;
+    if (addr >= dev->start && addr <= dev->end) {
+        return dev;
+    }
+    /* A monotonic index can retain a relocated BAR's old page. */
+    return vm_find_mmio_slow(vm, addr);
 }
 
 

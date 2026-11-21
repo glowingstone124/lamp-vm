@@ -41,7 +41,7 @@ static inline uint32_t mmu_core_id_for_cpu(VM *vm, const VCPU *cpu) {
     if (!vm) {
         return 0u;
     }
-    if (!cpu || cpu->core_id < 0 || cpu->core_id >= (int)MMU_MAX_CORES) {
+    if (!cpu || cpu->core_id < 0 || cpu->core_id >= (int)VM_MAX_CORES) {
         return 0u;
     }
     if (vm->smp_cores > 0 && cpu->core_id >= vm->smp_cores) {
@@ -243,7 +243,7 @@ static uint32_t mmu_read32(VM *vm, uint32_t addr) {
     const uint32_t offset = addr - MMU_BASE;
     switch (offset) {
         case MMU_REG_CAP:
-            return (3u) | (2u << 8) | (12u << 16) | ((MMU_MAX_CORES & 0xFFu) << 24);
+            return (3u) | (2u << 8) | (12u << 16) | ((VM_MAX_CORES & 0xFFu) << 24);
         case MMU_REG_CTRL:
             return vm->mmu.ctrl[core_id];
         case MMU_REG_ROOT_LO:

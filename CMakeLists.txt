@@ -47,6 +47,11 @@ if(VM_STATIC AND (VM_ASAN OR VM_UBSAN))
 endif()
 
 set(SOURCES
+        src/async/async_base.c
+        src/async/async_poll.c
+        src/async/async_kqueue.c
+        src/async/async_uring.c
+        src/async/async_iocp.c
         src/vm.c
         src/engines/engine.c
         src/engines/classic.c
@@ -63,6 +68,8 @@ set(SOURCES
         src/engines/jit/arm64/arm64_ops.c
         src/engines/jit/arm64/memory_arm64.c
         src/engines/jit/x86_64/codegen_x86_64.c
+        src/engines/jit/x86_64/x86_64_emitter.c
+        src/engines/jit/x86_64/x86_64_ops.c
         src/engines/jit/x86_64/memory_x86_64.c
         src/runtime_stats.c
         src/debug.c
@@ -171,6 +178,13 @@ endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(lampvm PRIVATE Threads::Threads)
+include(cmake/Gpu2D.cmake)
+lampvm_add_gpu_2d(lampvm ${CMAKE_CURRENT_SOURCE_DIR})
+
+include(CTest)
+if(BUILD_TESTING AND UNIX)
+    add_subdirectory(tests)
+endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(lampvm PRIVATE m)

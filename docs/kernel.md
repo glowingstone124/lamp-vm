@@ -242,6 +242,12 @@ Note:
 ## Filesystem and Block I/O (Current)
 
 - `blk` layer provides synchronous sector read/write over disk MMIO command interface
+- Regular-file syscalls use 4 KiB buffers instead of 128-byte chunks, reducing
+  repeated inode lookup and whole-block writes. Stream/socket buffering keeps
+  its existing sizes and short-I/O behavior.
+- ext4 skips old-data reads for full-block overwrites. Full-block reads go
+  directly to the caller buffer, and cached partial reads copy only the
+  requested slice. The cache remains write-through.
 - `fs_open` dispatch:
   - `/dev/*` -> scheduler special fds
   - `/proc/*` -> generated read-only procfs files
@@ -260,6 +266,10 @@ Note:
   - `unlink` clears the directory entry/inode metadata but does not reclaim blocks/inodes yet
   - sparse/non-EOF hole write is not supported (`ENOSYS`)
   - deep extent tree growth (`depth > 0`) is not supported (`ENOSYS`)
+
+The real-kernel I/O regression and request-count benchmark is documented in
+[`kernel/tests/README.io.md`](../kernel/tests/README.io.md). It boots a test init
+task using the production syscall/ext4/block paths and writes only a disk copy.
 
 ## Contract With BIOS
 
@@ -323,3 +333,13 @@ $LAMP_LD -T bios/boot_flat.ld bios/bios.o -o bios/boot.bin
 ```bash
 ./build/lampvm --bin bios/boot.bin --smp 1
 ```
+
+
+## Window manager and SDF text
+
+The kernel compositor starts managed terminal, video and font-specimen windows,
+focus, z-order, dragging, resize, minimize/restore, close and a taskbar. It also
+exposes retained XRGB8888 surfaces and input events to kernel clients. Titles
+and text use bundled JetBrains Mono ASCII signed-distance fields with bilinear sampling
+and alpha blending. See [the WM guide](../kernel/README.wm.md) for controls,
+API contracts, memory reservations and native/VM tests.

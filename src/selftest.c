@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "selftest.h"
 #include "vm.h"
@@ -18,6 +21,7 @@
 #include "io_devices/audio/audio.h"
 #include "io_devices/ether/ether.h"
 #include "io_devices/ether/ether_backend.h"
+#include "io_devices/gpu/gpu.h"
 #include "io_devices/iommu/iommu_mmio_register.h"
 #include "io_devices/mmu/mmu_mmio_register.h"
 #include "io_devices/pcie/pcie.h"
@@ -41,6 +45,60 @@ static VM *selftest_vm_create(size_t memory_size,
 }
 
 #define vm_create selftest_vm_create
+
+static int run_selftest_disk_error_completion(void) {
+#if defined(_WIN32)
+    return 1;
+#else
+    char path[] = "/tmp/lampvm-disk-selftest-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 0;
+    int sized = ftruncate(fd, 4u * DISK_SECTOR_SIZE) == 0;
+    close(fd);
+    uint64_t program[] = { INST(OP_HALT, 0, 0, 0, 0) };
+    VM *vm = sized ? vm_create(MEM_SIZE, program, 1u, NULL, 0, NULL, 1) : NULL;
+    if (!vm) {
+        unlink(path);
+        return 0;
+    }
+    disk_init(vm, path);
+    unlink(path);
+    int ok = vm->disk.initialized;
+    const struct { uint32_t count, lba, addr; } invalid[] = {
+        { 0u, 0u, 0x3000u },
+        { 1u, 4u, 0x3000u },
+        { 1u, 0u, (uint32_t)MEM_SIZE - 128u },
+    };
+    for (size_t i = 0; ok && i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        vm_interrupt_eoi(vm, BSP_CORE, INT_DISK_COMPLETE);
+        vm->disk.count = invalid[i].count;
+        vm->disk.lba = invalid[i].lba;
+        vm->disk.mem_addr = invalid[i].addr;
+        disk_cmd(vm, DISK_CMD_READ);
+        ok = disk_read_status(vm) == DISK_STATUS_ERROR &&
+             vm->disk.in_flight == 0 &&
+             (vm_interrupt_read_pending32(vm, BSP_CORE, 0u) &
+              (1u << INT_DISK_COMPLETE)) != 0u;
+    }
+    if (ok) {
+        /* A valid command rejected by the submission path still completes. */
+        lamp_async_t *saved_aio = vm->aio;
+        vm->aio = NULL;
+        vm->disk.count = 1u;
+        vm->disk.lba = 0u;
+        vm->disk.mem_addr = 0x3000u;
+        vm_interrupt_eoi(vm, BSP_CORE, INT_DISK_COMPLETE);
+        disk_cmd(vm, DISK_CMD_WRITE);
+        ok = disk_read_status(vm) == DISK_STATUS_ERROR &&
+             vm->disk.in_flight == 0 &&
+             (vm_interrupt_read_pending32(vm, BSP_CORE, 0u) &
+              (1u << INT_DISK_COMPLETE)) != 0u;
+        vm->aio = saved_aio;
+    }
+    vm_destroy(vm);
+    return ok;
+#endif
+}
 
 static int run_selftest_startap_cpuid(void) {
     const vm_addr_t flag_addr = 0x3000;
@@ -435,6 +493,19 @@ static int run_selftest_pcie_enumeration(void) {
     ok = ok && (scratch_read == 0xCAFEBABEu);
     vm_mmio_write32(vm, bar_base + 0u, 0x12345678u);
     ok = ok && (demo_state.scratch == 0x12345678u);
+
+    /* The sparse page index is monotonic: relocation must publish the new
+     * page while the stale old page is rejected by the live range check. */
+    const uint32_t moved_bar_base = 0x00A20000u;
+    vm_mmio_write32(vm, fn_addr + PCI_CFG_BAR0, moved_bar_base);
+    ok = ok && find_mmio(vm, bar_base) == NULL &&
+         find_mmio(vm, moved_bar_base) != NULL &&
+         vm_mmio_read32(vm, moved_bar_base) == 0x12345678u;
+    vm_mmio_write32(vm, fn_addr + PCI_CFG_COMMAND, PCI_COMMAND_BUS_MASTER);
+    ok = ok && find_mmio(vm, moved_bar_base) == NULL;
+    vm_mmio_write32(vm, fn_addr + PCI_CFG_COMMAND,
+                    PCI_COMMAND_MEM_ENABLE | PCI_COMMAND_BUS_MASTER);
+    ok = ok && find_mmio(vm, moved_bar_base) != NULL;
 
     /* MSI: enable, program address (core 0) + data (vector 40), then have the "device" notify. */
     const uint32_t vector = 40u;
@@ -1126,6 +1197,59 @@ static int run_selftest_ps2_controller(void) {
     return ok;
 }
 
+static int run_selftest_memcpy(void) {
+    enum {
+        root = 0x4000u, table = 0x5000u,
+        src = 0x80FFBu, dst = 0x90FFDu, alias = 0x92001u,
+        src_first = 0x20000u, src_second = 0x22000u,
+        dst_first = 0x24000u, dst_second = 0x26000u
+    };
+    static const uint8_t pattern[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    uint64_t program[] = {
+        INST(OP_MOVI, 1, 0, 0, dst),
+        INST(OP_MOVI, 2, 0, 0, src),
+        INST(OP_MEMCPY, 1, 2, 0, sizeof(pattern)),
+        INST(OP_MOVI, 1, 0, 0, alias),
+        INST(OP_MOVI, 2, 0, 0, 0x81000u),
+        INST(OP_MEMCPY, 1, 2, 0, 5),
+        INST(OP_HALT, 0, 0, 0, 0),
+    };
+    VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]),
+                       NULL, 0, NULL, 1);
+    if (!vm) {
+        return 0;
+    }
+
+    const uint32_t code = PROGRAM_BASE & ~VM_RAM_PAGE_MASK;
+    const uint32_t perms = MMU_PTE_P | MMU_PTE_W | MMU_PTE_X;
+    store_le32(vm->memory + root, table | perms);
+    store_le32(vm->memory + table + (code >> 12) * 4u, code | perms);
+    store_le32(vm->memory + table + (src >> 12) * 4u, src_first | MMU_PTE_P);
+    store_le32(vm->memory + table + ((src >> 12) + 1u) * 4u, src_second | perms);
+    store_le32(vm->memory + table + (dst >> 12) * 4u, dst_first | perms);
+    store_le32(vm->memory + table + ((dst >> 12) + 1u) * 4u, dst_second | perms);
+    /* Distinct virtual addresses must retain forward-copy semantics if their
+     * physical bytes overlap. */
+    store_le32(vm->memory + table + (alias >> 12) * 4u, src_second | perms);
+    memcpy(vm->memory + src_first + (src & VM_RAM_PAGE_MASK), pattern, 5u);
+    memcpy(vm->memory + src_second, pattern + 5u, sizeof(pattern) - 5u);
+    vm->mmu.root[0] = root;
+    vm->mmu.ctrl[0] = MMU_CTRL_ENABLE;
+    vm_ram_enable_write_tracking(vm);
+    const uint64_t first_generation = vm_ram_page_generation_acquire(vm, dst_first);
+    const uint64_t second_generation = vm_ram_page_generation_acquire(vm, dst_second);
+    int ok = vm_run_headless(vm, 128u) &&
+             memcmp(vm->memory + dst_first + (dst & VM_RAM_PAGE_MASK), pattern, 3u) == 0 &&
+             memcmp(vm->memory + dst_second, pattern + 3u, sizeof(pattern) - 3u) == 0 &&
+             vm_ram_page_generation_acquire(vm, dst_first) > first_generation &&
+             vm_ram_page_generation_acquire(vm, dst_second) > second_generation;
+    for (uint32_t i = 0; i <= 5u; i++) {
+        ok = ok && vm->memory[src_second + i] == pattern[5];
+    }
+    vm_destroy(vm);
+    return ok;
+}
+
 static int run_selftest_fb_accel(void) {
     uint64_t program[] = {
         INST(OP_HALT, 0, 0, 0, 0),
@@ -1139,12 +1263,27 @@ static int run_selftest_fb_accel(void) {
         (void)vm_fb_take_row_dirty(vm, row);
     }
     {
+        /* The kernel saves the vfork user stack in the reclaimed RAM. */
+        const vm_addr_t scratch = 0x00680000u;
+        vm_write32(vm, scratch, 0x11223344u);
+        vm_write8(vm, scratch + 1u, 0xAAu);
+        ok = ok && find_mmio(vm, scratch) == NULL &&
+             load_le32(vm->memory + scratch) == 0x1122AA44u &&
+             vm_read32(vm, scratch) == 0x1122AA44u &&
+             vm_read8(vm, scratch + 1u) == 0xAAu;
+        for (size_t row = 0; row < FB_HEIGHT; row++) {
+            const int dirty = vm_fb_take_row_dirty(vm, row);
+            ok = ok && !dirty;
+        }
+    }
+    {
         const size_t target_row = 17u;
         const size_t target_col = 3u;
         const vm_addr_t target_addr = (vm_addr_t)FB_BASE(vm->memory_size) +
                                       (vm_addr_t)((target_row * FB_WIDTH + target_col) * FB_BPP);
         vm_write32(vm, target_addr, 0x0055AA11u);
         ok = ok && (vm_read32(vm, target_addr) == 0x0055AA11u);
+        ok = ok && (vm_mmio_read32(vm, target_addr) == 0x0055AA11u);
         for (size_t row = 0; row < FB_HEIGHT; row++) {
             const int dirty = vm_fb_take_row_dirty(vm, row);
             ok = ok && (dirty == ((row == target_row) ? 1 : 0));
@@ -1253,6 +1392,49 @@ static int run_selftest_pci_ethernet(void) {
     return ok;
 }
 
+static uint32_t selftest_gpu_platform_command(
+        const gpu_command_context_t *context, void *opaque) {
+    uint32_t *seen = (uint32_t *)opaque;
+    if (!context || !seen || context->width != FB_WIDTH ||
+        context->height != FB_HEIGHT ||
+        context->vram_size != LAMP_GPU_VRAM_SIZE) {
+        return LAMP_GPU_CMD_RESULT_BACKEND_ERROR;
+    }
+    *seen = context->args[0];
+    return LAMP_GPU_CMD_RESULT_OK;
+}
+
+static int selftest_matrix_dma(VM *vm, uint32_t fn, uint32_t ctrl) {
+    /* A 12-byte window contains three FP32 scalars in the same page. */
+    const uint32_t iova = 0x20000100u, pa = 0x30100u;
+    vm_mmio_write32(vm, IOMMU_BASE + IOMMU_REG_DEVSEL, IOMMU_DEV_GPU);
+    vm_mmio_write32(vm, IOMMU_BASE + IOMMU_REG_IOVA_BASE_LO, iova);
+    vm_mmio_write32(vm, IOMMU_BASE + IOMMU_REG_IOVA_SIZE, 12u);
+    vm_mmio_write32(vm, IOMMU_BASE + IOMMU_REG_PA_BASE_LO, pa);
+    vm_mmio_write32(vm, IOMMU_BASE + IOMMU_REG_DEV_CTRL, IOMMU_DEV_CTRL_ENABLE);
+    vm_mmio_write32(vm, IOMMU_BASE + IOMMU_REG_CTRL, IOMMU_CTRL_ENABLE);
+    store_le32(vm->memory + pa, 0x3f800000u);
+    store_le32(vm->memory + pa + 4u, 0x40000000u);
+    store_le32(vm->memory + pa + 12u, 0x12345678u);
+    uint32_t args[] = {LAMP_GPU_MATRIX_ADD, 1, 1, 0, iova, iova + 4u, iova + 8u, 0};
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_OPCODE, LAMP_GPU_OPCODE_MATRIX_DISPATCH);
+    for (unsigned i = 0; i < 8; ++i) vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG0 + 4*i, args[i]);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1);
+    if (vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) != LAMP_GPU_CMD_RESULT_OK ||
+        vm_read32(vm, pa + 8u) != 0x40400000u) return 0;
+
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG6, iova + 12u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1);
+    if (vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) != LAMP_GPU_CMD_RESULT_BAD_ARGS ||
+        vm_read32(vm, pa + 12u) != 0x12345678u) return 0;
+
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG6, iova);
+    vm_mmio_write32(vm, fn + PCI_CFG_COMMAND, PCI_COMMAND_MEM_ENABLE);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1);
+    return vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) == LAMP_GPU_CMD_RESULT_BAD_ARGS &&
+           vm_read32(vm, pa) == 0x3f800000u;
+}
+
 static int run_selftest_pci_gpu(void) {
     uint64_t program[] = {INST(OP_HALT, 0, 0, 0, 0)};
     VM *vm = vm_create(MEM_SIZE, program, 1u, NULL, 0u, NULL, 1);
@@ -1268,10 +1450,22 @@ static int run_selftest_pci_gpu(void) {
     const uint32_t pixel_offset = (row * FB_WIDTH + col) * FB_BPP;
     const uint32_t color = 0x0011AACC;
     const uint32_t flipped_color = 0x00CC8844u;
+    const uint32_t draw_color = 0x00336699u;
+    const uint32_t line_color = 0x00FF7700u;
     const uint32_t second_scanout = FB_SIZE;
     const uint32_t vector = 41u;
+    uint32_t platform_seen = 0u;
     uint32_t id = vm_mmio_read32(vm, fn_addr + PCI_CFG_VENDOR_ID);
     uint32_t class_rev = vm_mmio_read32(vm, fn_addr + PCI_CFG_REVISION_ID);
+
+    ok = ok && gpu_device_register_command(
+        vm, LAMP_GPU_OPCODE_PLATFORM_FIRST,
+        LAMP_GPU_CAP_PLATFORM_3D,
+        selftest_gpu_platform_command, &platform_seen) == 0;
+    ok = ok && gpu_device_register_command(
+        vm, LAMP_GPU_OPCODE_2D_FILL_RECT,
+        0u,
+        selftest_gpu_platform_command, &platform_seen) != 0;
 
     ok = ok && (id & 0xFFFFu) == LAMP_PCI_VENDOR_ID;
     ok = ok && (id >> 16) == LAMP_PCI_GPU_DEVICE_ID;
@@ -1287,8 +1481,15 @@ static int run_selftest_pci_gpu(void) {
 
     ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_MAGIC) == LAMP_GPU_MAGIC;
     ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_VRAM_SIZE) == LAMP_GPU_VRAM_SIZE;
-    ok = ok && (vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CAPS) &
-                LAMP_GPU_CAP_CURSOR) != 0u;
+    const uint32_t gpu_caps = vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CAPS);
+    ok = ok && (gpu_caps & (LAMP_GPU_CAP_CURSOR | LAMP_GPU_CAP_2D_FILL |
+                            LAMP_GPU_CAP_2D_COPY | LAMP_GPU_CAP_2D_LINE |
+                            LAMP_GPU_CAP_COMMAND_TABLE |
+                            LAMP_GPU_CAP_PLATFORM_3D)) ==
+                   (LAMP_GPU_CAP_CURSOR | LAMP_GPU_CAP_2D_FILL |
+                    LAMP_GPU_CAP_2D_COPY | LAMP_GPU_CAP_2D_LINE |
+                    LAMP_GPU_CAP_COMMAND_TABLE |
+                    LAMP_GPU_CAP_PLATFORM_3D);
     for (size_t dirty_row = 0; dirty_row < FB_HEIGHT; dirty_row++) {
         (void)vm_fb_take_row_dirty(vm, dirty_row);
     }
@@ -1304,6 +1505,99 @@ static int run_selftest_pci_gpu(void) {
         const int dirty = vm_fb_take_row_dirty(vm, dirty_row);
         ok = ok && (dirty == ((dirty_row == row) ? 1 : 0));
     }
+
+    /* Drawing to the active surface updates both VRAM and the host shadow. */
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_RECT_X, 200u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_RECT_Y, 100u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_RECT_W, 2u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_RECT_H, 2u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_RECT_COLOR, draw_color);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_COMMAND,
+                    LAMP_GPU_CMD_FILL_RECT);
+    ok = ok && vm_mmio_read32(vm, vram +
+                              ((100u * FB_WIDTH + 200u) * FB_BPP)) == draw_color &&
+         vm->fb[100u * FB_WIDTH + 200u] == draw_color;
+
+    /* Render into the non-visible surface. Fill and overlapping copy must not
+     * touch the current host scanout; the next page flip publishes them. */
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG0, second_scanout);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG1, 100u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG2, 70u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG3, 4u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG4, 4u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG5, draw_color);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_OPCODE,
+                    LAMP_GPU_OPCODE_2D_FILL_RECT);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) ==
+               LAMP_GPU_CMD_RESULT_OK;
+    ok = ok && vm_mmio_read32(vm, vram + second_scanout +
+                              ((70u * FB_WIDTH + 100u) * FB_BPP)) == draw_color &&
+         vm->fb[70u * FB_WIDTH + 100u] == 0u;
+
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG0, second_scanout);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG1, 100u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG2, 70u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG3, 102u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG4, 72u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG5, 4u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG6, 4u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_OPCODE,
+                    LAMP_GPU_OPCODE_2D_COPY_RECT);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) ==
+               LAMP_GPU_CMD_RESULT_OK;
+    ok = ok && vm_mmio_read32(vm, vram + second_scanout +
+                              ((75u * FB_WIDTH + 105u) * FB_BPP)) == draw_color;
+
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG0, second_scanout);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG1, 110u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG2, 80u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG3, 114u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG4, 84u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG5, line_color);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_OPCODE,
+                    LAMP_GPU_OPCODE_2D_DRAW_LINE);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) ==
+               LAMP_GPU_CMD_RESULT_OK;
+    ok = ok && vm_mmio_read32(vm, vram + second_scanout +
+                              ((82u * FB_WIDTH + 112u) * FB_BPP)) == line_color;
+
+    /* RGB565 upload scales from guest RAM and leaves back-buffer content
+     * invisible. Invalid dimensions and DMA ranges must not mutate pixels. */
+    const uint32_t image_addr = 0x10000u;
+    const uint8_t image565[8] = {0u, 248u, 224u, 7u, 31u, 0u, 255u, 255u};
+    memcpy(vm->memory + image_addr, image565, sizeof(image565));
+    uint32_t image_args[8] = {second_scanout, 300u, 100u, 4u, 4u, image_addr, 2u, 2u};
+    for (uint32_t i = 0; i < 8u; i++)
+        vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG0 + i * 4u, image_args[i]);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_OPCODE, LAMP_GPU_OPCODE_RGB565_BLIT);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) == LAMP_GPU_CMD_RESULT_OK;
+    const uint32_t image_colors[4] = {0xff0000u, 0xff00u, 0xffu, 0xffffffu};
+    for (uint32_t y = 0; y < 4; y++) for (uint32_t x = 0; x < 4; x++) {
+        uint32_t at = (100u + y) * FB_WIDTH + 300u + x;
+        ok = ok && vm_mmio_read32(vm, vram + second_scanout + at * 4u) == image_colors[(y / 2u) * 2u + x / 2u];
+        ok = ok && vm->fb[at] == 0;
+    }
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG6, UINT32_MAX);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) == LAMP_GPU_CMD_RESULT_BAD_ARGS;
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG6, 2u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG5, (uint32_t)vm->memory_size - 2u);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) == LAMP_GPU_CMD_RESULT_BAD_ARGS;
+    ok = ok && vm_mmio_read32(vm, vram + second_scanout + (100u * FB_WIDTH + 300u) * 4u) == 0xff0000u;
+
+    /* A backend-private opcode uses the same direct table without changing
+     * the core GPU dispatcher. */
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_ARG0, 0xC001CAFEu);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_OPCODE,
+                    LAMP_GPU_OPCODE_PLATFORM_FIRST);
+    vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_CMD_SUBMIT, 1u);
+    ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CMD_RESULT) ==
+               LAMP_GPU_CMD_RESULT_OK && platform_seen == 0xC001CAFEu;
 
     uint32_t cap = vm_mmio_read32(vm, fn_addr + PCI_CFG_CAP_PTR) & 0xFCu;
     while (cap >= PCI_CFG_CAP_START && cap < 0x100u) {
@@ -1325,6 +1619,8 @@ static int run_selftest_pci_gpu(void) {
     ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_COMPLETE_SEQ) == 2u;
     ok = ok && vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_SCANOUT_OFFSET) == second_scanout;
     ok = ok && vm->fb[(size_t)row * FB_WIDTH + col] == flipped_color;
+    ok = ok && vm->fb[75u * FB_WIDTH + 105u] == draw_color &&
+         vm->fb[82u * FB_WIDTH + 112u] == line_color;
     ok = ok && (vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_IRQ_STATUS) &
                 LAMP_GPU_IRQ_FLIP_COMPLETE) != 0u;
     ok = ok && ((vm_interrupt_read_pending32(vm, 0, vector / 32u) >> (vector % 32u)) & 1u) != 0u;
@@ -1363,6 +1659,13 @@ static int run_selftest_pci_gpu(void) {
 
     vm_mmio_write32(vm, ctrl + LAMP_GPU_REG_COMMAND, LAMP_GPU_CMD_DISABLE);
     ok = ok && vm->fb[(size_t)row * FB_WIDTH + col] == 0u;
+    ok = ok && gpu_device_unregister_command(
+        vm, LAMP_GPU_OPCODE_PLATFORM_FIRST,
+        selftest_gpu_platform_command, &platform_seen) == 0;
+    ok = ok && (vm_mmio_read32(vm, ctrl + LAMP_GPU_REG_CAPS) &
+                LAMP_GPU_CAP_PLATFORM_3D) == 0u;
+    if (ok && (gpu_caps & LAMP_GPU_CAP_MATRIX_F32))
+        ok = selftest_matrix_dma(vm, fn_addr, ctrl);
     vm_destroy(vm);
     return ok;
 }
@@ -1585,6 +1888,9 @@ static int run_selftest_integer_flag_edges(void) {
           FLAG_CF | FLAG_SF | FLAG_OF },
         { OP_SUB, 0x80000000u, 1u, 0x7FFFFFFFu, FLAG_OF },
         { OP_SUB, 0u, 1u, 0xFFFFFFFFu, FLAG_CF | FLAG_SF },
+        { OP_OR, 0u, 0u, 0u, FLAG_ZF },
+        { OP_OR, 0x80000000u, 1u, 0x80000001u, FLAG_SF },
+        { OP_OR, 0u, 1u, 1u, 0u },
     };
     const uint32_t preserved_flags = FLAG_PF | FLAG_AF | 0x80000000u;
     uint64_t program[] = {
@@ -1619,6 +1925,99 @@ static int run_selftest_integer_flag_edges(void) {
     return ok;
 }
 
+static int run_selftest_sar_and_signed_branch_conformance(void) {
+    /* Verify signed arithmetic right shift (OP_SAR), signed branches with OF=1
+     * (SF==OF when both set), immediate bitwise/shift/rotate, unsigned DIV/MOD,
+     * LOAD flag clearing, and PUSH/POP + CALL/RCALL/CALLR/RET across engines. */
+    const vm_addr_t data_addr = 0x3600u;
+    const vm_addr_t sub_rcall = PROGRAM_BASE + 36u * 8u;
+    const vm_addr_t sub_callr = PROGRAM_BASE + 40u * 8u;
+    uint64_t program[] = {
+        /* 0..7: OP_SAR on negative & shift-0 values */
+        INST(OP_MOVI, 1, 0, 0, (uint32_t)-1000),
+        INST(OP_MOVI, 2, 0, 0, 3),
+        INST(OP_SAR, 3, 1, 2, 0),            /* r3 = -125 (0xFFFFFF83) */
+        INST(OP_MOVI, 2, 0, 0, 0),
+        INST(OP_SAR, 4, 1, 2, 0),            /* r4 = -1000, shift by 0 */
+        INST(OP_MOVI, 5, 0, 0, 0x80000000u),
+        INST(OP_MOVI, 2, 0, 0, 31),
+        INST(OP_SAR, 6, 5, 2, 0),            /* r6 = 0xFFFFFFFF */
+
+        /* 8..15: Signed overflow branches (SF=1, OF=1 -> SF==OF, so JG/JGE true!) */
+        INST(OP_MOVI, 7, 0, 0, 0x7FFFFFFFu),
+        INST(OP_ADDI, 7, 7, 0, 1),           /* 0x80000000: SF=1, OF=1, ZF=0 */
+        INST(OP_RJG, 0, 0, 0, 16),           /* must take -> 12 */
+        INST(OP_MOVI, 15, 0, 0, 0xBAD1u),
+        INST(OP_MOVI, 7, 0, 0, 0x80000000u),
+        INST(OP_SUBI, 7, 7, 0, 1),           /* 0x7FFFFFFF: SF=0, OF=1, ZF=0 */
+        INST(OP_RJL, 0, 0, 0, 16),           /* SF!=OF -> must take -> 16 */
+        INST(OP_MOVI, 15, 0, 0, 0xBAD2u),
+
+        /* 16..23: Immediate bitwise, shift, rotate */
+        INST(OP_MOVI, 8, 0, 0, 0x12345678u),
+        INST(OP_ANDI, 9, 8, 0, 0x00FF00FFu), /* 0x00340078 */
+        INST(OP_ORI, 9, 9, 0, 0x0F000000u),  /* 0x0F340078 */
+        INST(OP_XORI, 9, 9, 0, 0x000000FFu), /* 0x0F340087 */
+        INST(OP_SHLI, 10, 8, 0, 4),          /* 0x23456780 */
+        INST(OP_SHRI, 11, 10, 0, 8),         /* 0x00234567 */
+        INST(OP_ROLI, 12, 8, 0, 8),          /* 0x34567812 */
+        INST(OP_RORI, 13, 8, 0, 8),          /* 0x78123456 */
+
+        /* 24..33: Unsigned DIV/MOD + LOAD flag clearing (CF=1 before LOAD) */
+        INST(OP_MOVI, 14, 0, 0, 0x80000005u),
+        INST(OP_MOVI, 2, 0, 0, 10),
+        INST(OP_DIV, 16, 14, 2, 0),          /* 214748365 */
+        INST(OP_MOD, 17, 14, 2, 0),          /* 3 */
+        INST(OP_MOVI, 18, 0, 0, data_addr),
+        INST(OP_MOVI, 19, 0, 0, 0x42u),
+        INST(OP_STORE, 19, 18, 0, 0),
+        INST(OP_SUBI, 2, 2, 0, 20),          /* sets CF=1 */
+        INST(OP_LOAD, 20, 18, 0, 0),         /* must clear CF & OF */
+        INST(OP_RJC, 0, 0, 0, 16),           /* must NOT take */
+
+        /* 34..35: PUSH/POP + RCALL/CALLR/RET */
+        INST(OP_RCALL, 0, 0, 0, (uint32_t)(sub_rcall - (PROGRAM_BASE + 34u * 8u))),
+        INST(OP_HALT, 0, 0, 0, 0),
+
+        /* 36..39: sub_rcall */
+        INST(OP_PUSH, 20, 0, 0, 0),
+        INST(OP_MOVI, 21, 0, 0, sub_callr),
+        INST(OP_CALLR, 21, 0, 0, 0),
+        INST(OP_RET, 0, 0, 0, 0),
+
+        /* 40..42: sub_callr */
+        INST(OP_POP, 22, 0, 0, 0),
+        INST(OP_ADDI, 22, 22, 0, 7),         /* 0x42 + 7 = 0x49 */
+        INST(OP_RET, 0, 0, 0, 0),
+    };
+    VM *vm = vm_create(MEM_SIZE, program,
+                       sizeof(program) / sizeof(program[0]),
+                       NULL, 0, NULL, 1);
+    if (!vm) {
+        return 0;
+    }
+    vm->cpu_frequency_hz = 0u;
+    init_ivt(vm);
+    int ok = vm_run_headless(vm, 1000u);
+    const VCPU *cpu = &vm->cpus[0];
+    ok = ok && !atomic_is_vm_panicked(vm) &&
+         cpu->regs[3] == (uint32_t)-125 &&
+         cpu->regs[4] == (uint32_t)-1000 &&
+         cpu->regs[6] == 0xFFFFFFFFu &&
+         cpu->regs[9] == 0x0F340087u &&
+         cpu->regs[10] == 0x23456780u &&
+         cpu->regs[11] == 0x00234567u &&
+         cpu->regs[12] == 0x34567812u &&
+         cpu->regs[13] == 0x78123456u &&
+         cpu->regs[15] == 0u &&
+         cpu->regs[16] == (0x80000005u / 10u) &&
+         cpu->regs[17] == (0x80000005u % 10u) &&
+         cpu->regs[20] == 0x42u &&
+         cpu->regs[22] == 0x49u;
+    vm_destroy(vm);
+    return ok;
+}
+
 static int run_selftests_for_engine(VmExecutionEngine engine) {
     g_selftest_engine = engine;
     int ok1 = run_selftest_startap_cpuid();
@@ -1645,6 +2044,8 @@ static int run_selftests_for_engine(VmExecutionEngine engine) {
     int ok22 = run_selftest_cpu_pacing();
     int ok23 = run_selftest_mmu_global_tlb_flush();
     int ok24 = run_selftest_integer_flag_edges();
+    int ok25 = run_selftest_memcpy();
+    int ok26 = run_selftest_sar_and_signed_branch_conformance();
 
     printf("[selftest] engine=%s\n",
            engine == VM_ENGINE_CACHED ? "cached" :
@@ -1674,9 +2075,13 @@ static int run_selftests_for_engine(VmExecutionEngine engine) {
     printf("[selftest] cpu_pacing: %s\n", ok22 ? "PASS" : "FAIL");
     printf("[selftest] mmu_global_tlb_flush: %s\n", ok23 ? "PASS" : "FAIL");
     printf("[selftest] integer_flag_edges: %s\n", ok24 ? "PASS" : "FAIL");
+    printf("[selftest] memcpy: %s\n", ok25 ? "PASS" : "FAIL");
+    printf("[selftest] sar_and_signed_branch_conformance: %s\n",
+           ok26 ? "PASS" : "FAIL");
     return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 &&
             ok10 && ok11 && ok12 && ok13 && ok14 && ok15 && ok16 && ok17 &&
-            ok18 && ok19 && ok20 && ok21 && ok22 && ok23 && ok24) ? 0 : 1;
+            ok18 && ok19 && ok20 && ok21 && ok22 && ok23 && ok24 && ok25 &&
+            ok26) ? 0 : 1;
 }
 
 static int run_selftest_jit_code_arena(void) {
@@ -1827,6 +2232,95 @@ static int run_selftest_jit_region_control_flow(void) {
     return ok;
 }
 
+static int run_selftest_jit_store_side_exit(void) {
+    const vm_addr_t patched_ip = PROGRAM_BASE + 4u * sizeof(uint64_t);
+    const uint64_t expected_instructions = 6u;
+    uint64_t program[] = {
+        INST(OP_MOVI, 1, 0, 0, patched_ip),
+        INST(OP_MOVI, 2, 0, 0, 42u),
+        INST(OP_STORE32, 2, 1, 0, 0),
+        INST(OP_MOVI, 3, 0, 0, 0u),
+        INST(OP_MOVI, 3, 0, 0, 1u),
+        INST(OP_HALT, 0, 0, 0, 0),
+    };
+    VM *vm = vm_create(MEM_SIZE, program,
+                       sizeof(program) / sizeof(program[0]),
+                       NULL, 0, NULL, 1);
+    uint64_t executed;
+    int ok;
+
+    if (!vm) {
+        return 0;
+    }
+    vm->cpu_frequency_hz = 0u;
+    vm_engine_set(vm, VM_ENGINE_JIT);
+    init_ivt(vm);
+    ok = vm_run_headless(vm, 1000u);
+    executed = atomic_load_explicit(&vm->cpus[0].execution_times,
+                                    memory_order_relaxed);
+    ok = ok && !atomic_is_vm_panicked(vm) &&
+         executed == expected_instructions && vm->cpus[0].regs[3] == 42u;
+    vm_destroy(vm);
+    return ok;
+}
+
+static uint32_t selftest_jit_read_flags(VM *vm, VCPU *cpu, vm_addr_t addr) {
+    (void) vm;
+    (void) addr;
+    return cpu->flags;
+}
+
+static int run_selftest_jit_flag_materialization(void) {
+    const VmJitBackend *backend = vm_jit_codegen_host_backend();
+    const uint32_t arithmetic_mask = FLAG_CF | FLAG_ZF | FLAG_SF | FLAG_OF;
+    VmJitBlock block = {
+        .count = 5u,
+        .ops = {
+            { .op = OP_ADD, .rd = 3, .rs1 = 1, .rs2 = 2 },
+            { .op = OP_SUB, .rd = 3, .rs1 = 0, .rs2 = 2 },
+            { .op = OP_LOAD32, .rd = 6, .rs1 = 0 },
+            { .op = OP_MOVI, .rd = 4, .imm = -1 },
+            { .op = OP_ADD, .rd = 5, .rs1 = 4, .rs2 = 4 },
+        },
+    };
+    VmJitCode code = {0};
+    int ok = 1;
+
+    if (!backend->available()) {
+        return 1;
+    }
+    const uint64_t program[] = { INST(OP_HALT, 0, 0, 0, 0) };
+    VM *vm = vm_create(MEM_SIZE, program, 1u, NULL, 0, NULL, 1);
+    if (!vm) {
+        return 0;
+    }
+    VmJitMemoryOps memory = *backend->memory_ops();
+    memory.read32 = selftest_jit_read_flags;
+    for (uint32_t i = 0u; i < block.count; ++i) {
+        block.ops[i].ip = PROGRAM_BASE + i * 8u;
+    }
+    /* Compile directly so interpreter fallback cannot hide a lowering bug. */
+    ok = backend->compile(&block, &memory, &code);
+    for (uint32_t i = 0u; ok && i < 4u; ++i) {
+        VCPU *cpu = &vm->cpus[0];
+        const uint32_t preserved = (i & 1u) ? ~arithmetic_mask : 0u;
+        memset(cpu->regs, 0, sizeof(cpu->regs));
+        cpu->regs[1] = 0x7FFFFFFFu;
+        cpu->regs[2] = 1u;
+        cpu->flags = preserved | ((i & 2u) ? arithmetic_mask : 0u);
+        ok = code.entry(vm, cpu) == block.count &&
+             cpu->regs[3] == 0xFFFFFFFFu &&
+             cpu->regs[6] == (preserved | FLAG_CF | FLAG_SF) &&
+             cpu->regs[5] == 0xFFFFFFFEu &&
+             cpu->flags == (preserved | FLAG_CF | FLAG_SF) &&
+             cpu->last_ip == block.ops[block.count - 1u].ip &&
+             cpu->ip == PROGRAM_BASE + block.count * 8u;
+    }
+    vm_jit_code_destroy(&code);
+    vm_destroy(vm);
+    return ok;
+}
+
 static int run_selftest_jit_bitwise_lowering(void) {
     const uint64_t expected_instructions = 15u;
     uint64_t program[] = {
@@ -1877,7 +2371,48 @@ static int run_selftest_jit_bitwise_lowering(void) {
     return ok;
 }
 
+static int run_selftest_jit_cross_page_smc(void) {
+    /* Verify that writing to a compiled code page on a DIFFERENT 4KB page
+     * invalidates chained native dispatch entries and executes the new code. */
+    const vm_addr_t page2_code = PROGRAM_BASE + VM_RAM_PAGE_SIZE;
+    uint64_t program[] = {
+        /* 0: First call executes original code on page 2 (r1 = 11) */
+        INST(OP_CALL, 0, 0, 0, page2_code),
+        /* 1: Save first result into r2 */
+        INST(OP_MOV, 2, 1, 0, 0),
+        /* 2..4: Patch imm32 of page2_code[0] (MOVI r1, 11 -> MOVI r1, 99) */
+        INST(OP_MOVI, 3, 0, 0, page2_code),
+        INST(OP_MOVI, 4, 0, 0, 99u),
+        INST(OP_STORE32, 4, 3, 0, 0),
+        /* 5: Second call must NOT jump to stale chained block */
+        INST(OP_CALL, 0, 0, 0, page2_code),
+        INST(OP_HALT, 0, 0, 0, 0),
+    };
+    VM *vm = vm_create(MEM_SIZE, program,
+                       sizeof(program) / sizeof(program[0]),
+                       NULL, 0, NULL, 1);
+    if (!vm) {
+        return 0;
+    }
+    vm->cpu_frequency_hz = 0u;
+    vm_engine_set(vm, VM_ENGINE_JIT);
+    init_ivt(vm);
+    /* Install callee on page 2: MOVI r1, 11; RET */
+    vm_write64_cpu(vm, &vm->cpus[0], page2_code, INST(OP_MOVI, 1, 0, 0, 11u));
+    vm_write64_cpu(vm, &vm->cpus[0], page2_code + 8u, INST(OP_RET, 0, 0, 0, 0));
+
+    int ok = vm_run_headless(vm, 1000u);
+    ok = ok && !atomic_is_vm_panicked(vm) &&
+         vm->cpus[0].regs[2] == 11u &&
+         vm->cpus[0].regs[1] == 99u;
+    vm_destroy(vm);
+    return ok;
+}
+
 int run_selftests(void) {
+    const int disk_error_completion_ok = run_selftest_disk_error_completion();
+    printf("[selftest] disk_error_completion: %s\n",
+           disk_error_completion_ok ? "PASS" : "FAIL");
     const int classic_ok =
         run_selftests_for_engine(VM_ENGINE_CLASSIC) == 0;
     const int cached_ok =
@@ -1895,8 +2430,12 @@ int run_selftests(void) {
         run_selftest_ram_page_generations();
     const int jit_region_control_flow_ok =
         run_selftest_jit_region_control_flow();
+    const int jit_store_side_exit_ok = run_selftest_jit_store_side_exit();
     const int jit_bitwise_lowering_ok =
         run_selftest_jit_bitwise_lowering();
+    const int jit_flag_materialization_ok =
+        run_selftest_jit_flag_materialization();
+    const int jit_cross_page_smc_ok = run_selftest_jit_cross_page_smc();
     printf("[selftest] cached_fetch_invalidation: %s\n",
            invalidation_ok ? "PASS" : "FAIL");
     printf("[selftest] jit_block_invalidation: %s\n",
@@ -1907,13 +2446,20 @@ int run_selftests(void) {
            ram_page_generations_ok ? "PASS" : "FAIL");
     printf("[selftest] jit_region_control_flow: %s\n",
            jit_region_control_flow_ok ? "PASS" : "FAIL");
+    printf("[selftest] jit_store_side_exit: %s\n",
+           jit_store_side_exit_ok ? "PASS" : "FAIL");
     printf("[selftest] jit_bitwise_lowering: %s\n",
            jit_bitwise_lowering_ok ? "PASS" : "FAIL");
+    printf("[selftest] jit_flag_materialization: %s\n",
+           jit_flag_materialization_ok ? "PASS" : "FAIL");
+    printf("[selftest] jit_cross_page_smc: %s\n",
+           jit_cross_page_smc_ok ? "PASS" : "FAIL");
     g_selftest_engine = VM_ENGINE_CLASSIC;
-    return (classic_ok && cached_ok && threaded_ok && jit_ok &&
+    return (disk_error_completion_ok && classic_ok && cached_ok && threaded_ok && jit_ok &&
             invalidation_ok && jit_invalidation_ok && jit_code_arena_ok &&
             ram_page_generations_ok && jit_region_control_flow_ok &&
-            jit_bitwise_lowering_ok) ? 0 : 1;
+            jit_store_side_exit_ok && jit_bitwise_lowering_ok &&
+            jit_flag_materialization_ok && jit_cross_page_smc_ok) ? 0 : 1;
 }
 
 static const char *benchmark_engine_name(VmExecutionEngine engine) {

@@ -16,7 +16,10 @@
 #include "signal.h"
 #include "stdint.h"
 #include "stdio.h"
+#include "sys/select.h"
 #include "sys/socket.h"
+
+enum { VNC_IO_TIMEOUT_MS = 5000 };
 
 typedef struct {
     uint8_t bits_per_pixel;
@@ -44,13 +47,40 @@ static const VncPixelFormat default_pixel_format = {
     .blue_shift = 0,
 };
 
+static int vnc_wait_ready(int fd, int for_write, int timeout_ms) {
+    fd_set set;
+    struct timeval tv;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int rc;
+    if (for_write) {
+        rc = select(fd + 1, NULL, &set, NULL, &tv);
+    } else {
+        rc = select(fd + 1, &set, NULL, NULL, &tv);
+    }
+    if (rc == 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return (rc > 0 && FD_ISSET(fd, &set)) ? 0 : -1;
+}
+
 static int read_exact(int fd, void *buf, size_t len) {
     uint8_t *p = buf;
     while (len > 0) {
+        if (vnc_wait_ready(fd, 0, VNC_IO_TIMEOUT_MS) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
         ssize_t n = recv(fd, p, len, 0);
         if (n == 0) return 0;
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             perror("recv");
             return -1;
         }
@@ -63,11 +93,22 @@ static int read_exact(int fd, void *buf, size_t len) {
 static int write_exact(int fd, const void *buf, size_t len) {
     const uint8_t *p = buf;
     while (len > 0) {
+        if (vnc_wait_ready(fd, 1, VNC_IO_TIMEOUT_MS) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
         ssize_t n = send(fd, p, len, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             if (errno == EPIPE || errno == ECONNRESET) return -1;
             perror("send");
+            return -1;
+        }
+        if (n == 0) {
+            errno = EPIPE;
             return -1;
         }
         p += n;

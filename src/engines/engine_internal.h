@@ -156,6 +156,21 @@ static inline uint32_t vm_engine_rotr32(uint32_t value, uint32_t shift) {
     return (value >> shift) | (value << (32u - shift));
 }
 
+static inline uint32_t vm_engine_sar32(uint32_t value, uint32_t shift) {
+    shift &= 31u;
+    if (shift == 0u) {
+        return value;
+    }
+    if ((value & 0x80000000u) != 0u) {
+        return (value >> shift) | (~0u << (32u - shift));
+    }
+    return value >> shift;
+}
+
+static inline int vm_engine_flags_sf_eq_of(unsigned int flags) {
+    return ((flags & FLAG_SF) != 0u) == ((flags & FLAG_OF) != 0u);
+}
+
 static inline void vm_engine_host_cpu_relax(void) {
 #if defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");

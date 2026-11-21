@@ -11,7 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Per-VM ethernet state, stored in vm->ether */
+/* Per-VM ethernet state, stored in vm->ether.
+ * Protected by vm_shared_lock(vm) (recursive mutex shared with MMIO/IOMMU). */
 typedef struct {
     ether_backend_t backend;
     uint8_t mac[6];
@@ -27,7 +28,7 @@ typedef struct {
 
 #define ETHER_MMIO_BASE 0x00750000u
 
-static void ether_pump_rx(VM *vm, ether_state_t *e) {
+static void ether_pump_rx_locked(VM *vm, ether_state_t *e) {
     uint64_t dma_addr = 0u;
     if (!e || !e->active) return;
 
@@ -63,31 +64,38 @@ static void ether_pump_rx(VM *vm, ether_state_t *e) {
 }
 
 static uint32_t ether_reg_read32(VM *vm, ether_state_t *e, uint32_t off) {
+    uint32_t value = 0u;
     if (!e) return 0u;
+    vm_shared_lock(vm);
     if (off == ETHER_OFF_RX_LEN || off == ETHER_OFF_STATUS) {
-        ether_pump_rx(vm, e);
+        ether_pump_rx_locked(vm, e);
     }
 
     switch (off) {
-    case ETHER_OFF_TX_LO:   return e->tx_lo;
-    case ETHER_OFF_RX_LEN:  return e->rx_len;
-    case ETHER_OFF_RX_LO:   return e->rx_lo;
-    case ETHER_OFF_STATUS:  return e->status;
+    case ETHER_OFF_TX_LO:   value = e->tx_lo; break;
+    case ETHER_OFF_RX_LEN:  value = e->rx_len; break;
+    case ETHER_OFF_RX_LO:   value = e->rx_lo; break;
+    case ETHER_OFF_STATUS:  value = e->status; break;
     case ETHER_OFF_MAC_LO:
-        return ((uint32_t)e->mac[0]) | ((uint32_t)e->mac[1] << 8) |
-               ((uint32_t)e->mac[2] << 16) | ((uint32_t)e->mac[3] << 24);
+        value = ((uint32_t)e->mac[0]) | ((uint32_t)e->mac[1] << 8) |
+                ((uint32_t)e->mac[2] << 16) | ((uint32_t)e->mac[3] << 24);
+        break;
     case ETHER_OFF_MAC_HI:
-        return ((uint32_t)e->mac[4]) | ((uint32_t)e->mac[5] << 8);
-    default: return 0;
+        value = ((uint32_t)e->mac[4]) | ((uint32_t)e->mac[5] << 8);
+        break;
+    default: value = 0u; break;
     }
+    vm_shared_unlock(vm);
+    return value;
 }
 
 static void ether_reg_write32(VM *vm, ether_state_t *e, uint32_t off, uint32_t val) {
     if (!e) return;
+    vm_shared_lock(vm);
     switch (off) {
     case ETHER_OFF_TX_LEN:
         /* TX: copy frame from guest memory, send via backend */
-        if (val > 0 && val <= ETHER_MTU && e->backend.send) {
+        if (e->active && val > 0 && val <= ETHER_MTU && e->backend.send) {
             uint64_t dma_addr = 0u;
             uint8_t frame[ETHER_MTU];
             if (!vm_iommu_translate_dma_ex(vm, IOMMU_DEV_ETHER, e->tx_lo, val, IOMMU_DMA_READ, &dma_addr)) {
@@ -101,6 +109,7 @@ static void ether_reg_write32(VM *vm, ether_state_t *e, uint32_t off, uint32_t v
             }
             memcpy(frame, &vm->memory[(size_t)dma_addr], val);
             e->backend.send(e->backend.state, frame, val);
+            ether_pump_rx_locked(vm, e);
         }
         break;
     case ETHER_OFF_TX_LO:
@@ -121,6 +130,7 @@ static void ether_reg_write32(VM *vm, ether_state_t *e, uint32_t off, uint32_t v
     default:
         break;
     }
+    vm_shared_unlock(vm);
 }
 
 /* ---- Legacy fixed-MMIO compatibility window ---- */
@@ -176,7 +186,7 @@ int ether_init(VM *vm, ether_backend_t *backend) {
     if (vm->mmio_count < MAX_MMIO_DEVICES) {
         vm->mmio_devices[vm->mmio_count++] = &dev;
         if (vm->mmio_page_map_ready != 0u) {
-            vm_mmio_mark_range(vm, dev.start, dev.end);
+            vm_mmio_publish_device(vm, &dev);
         }
         VM_RUNTIME_LOG("Registered VM Ether to MMIO ID %d (MAC=%02x:%02x:%02x:%02x:%02x:%02x)\n",
                        vm->mmio_count, e->mac[0], e->mac[1], e->mac[2],
@@ -202,16 +212,26 @@ int ether_init(VM *vm, ether_backend_t *backend) {
 }
 
 void ether_shutdown(VM *vm) {
+    if (!vm) return;
+    vm_shared_lock(vm);
     ether_state_t *e = (ether_state_t *)vm->ether;
-    if (!e) return;
+    if (!e) {
+        vm_shared_unlock(vm);
+        return;
+    }
     e->active = 0;
     if (e->backend.close) e->backend.close(e->backend.state);
-    free(e);
     vm->ether = NULL;
+    vm_shared_unlock(vm);
+    free(e);
 }
 
 void ether_poll(VM *vm) {
+    if (!vm) return;
+    vm_shared_lock(vm);
     ether_state_t *e = (ether_state_t *)vm->ether;
-    if (!e || !e->active) return;
-    ether_pump_rx(vm, e);
+    if (e && e->active) {
+        ether_pump_rx_locked(vm, e);
+    }
+    vm_shared_unlock(vm);
 }

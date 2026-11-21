@@ -22,6 +22,9 @@ int vm_jit_code_assign_slot(const VmJitCodeArena *arena,
                             size_t slot_index,
                             VmJitCode *code);
 
+int vm_jit_code_publish_bytes(const void *bytes,
+                              size_t byte_count,
+                              VmJitCode *out);
 int vm_jit_code_publish(const uint32_t *words,
                         size_t word_count,
                         VmJitCode *out);

@@ -25,6 +25,7 @@
 #include "interrupt.h"
 #include "memory.h"
 #include "io_devices/disk/disk.h"
+#include "async/async_io.h"
 #include "io_devices/audio/audio.h"
 #include "io_devices/ether/ether.h"
 #include "io_devices/ether/ether_backend.h"
@@ -57,7 +58,7 @@ typedef struct {
     int core_id;
 } CpuThreadArg;
 
-void vm_mmio_mark_range(VM *vm, uint32_t start, uint32_t end) {
+static void vm_mmio_set_range_bits(VM *vm, uint32_t start, uint32_t end) {
     uint32_t first_page;
     uint32_t last_page;
     if (!vm || end < start) {
@@ -70,6 +71,90 @@ void vm_mmio_mark_range(VM *vm, uint32_t start, uint32_t end) {
                                  (unsigned char)(1u << (page & 7u)),
                                  memory_order_release);
     }
+}
+
+void vm_mmio_mark_range(VM *vm, uint32_t start, uint32_t end) {
+    if (!vm || end < start) {
+        return;
+    }
+    vm_mmio_set_range_bits(vm, start, end);
+    atomic_fetch_add_explicit(&vm->mmio_epoch, 1u, memory_order_release);
+}
+
+static VM_MmioPageTable *vm_mmio_get_or_create_page_table(VM *vm,
+                                                           uint32_t directory) {
+    uintptr_t table_bits = atomic_load_explicit(
+        &vm->mmio_page_tables[directory], memory_order_acquire);
+    if (table_bits != 0u) {
+        return (VM_MmioPageTable *)table_bits;
+    }
+
+    VM_MmioPageTable *new_table = malloc(sizeof(*new_table));
+    if (!new_table) {
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < VM_MMIO_RADIX_ENTRIES; i++) {
+        atomic_init(&new_table->devices[i], (uintptr_t)0u);
+    }
+
+    uintptr_t expected = 0u;
+    if (!atomic_compare_exchange_strong_explicit(
+            &vm->mmio_page_tables[directory], &expected,
+            (uintptr_t)new_table, memory_order_release, memory_order_acquire)) {
+        free(new_table);
+        return (VM_MmioPageTable *)expected;
+    }
+    return new_table;
+}
+
+static void vm_mmio_index_page(VM *vm, MMIO_Device *dev, uint32_t page) {
+    const uint32_t directory = page >> VM_MMIO_RADIX_BITS;
+    const uint32_t slot = page & VM_MMIO_RADIX_MASK;
+    const uint32_t page_start = page << VM_MMIO_PAGE_SHIFT;
+    const uint32_t page_end = page_start | (VM_RAM_PAGE_SIZE - 1u);
+    VM_MmioPageTable *table =
+        vm_mmio_get_or_create_page_table(vm, directory);
+    uintptr_t current;
+    uintptr_t desired = (uintptr_t)dev;
+
+    if (!table) {
+        return;
+    }
+    current = atomic_load_explicit(&table->devices[slot],
+                                   memory_order_acquire);
+    for (;;) {
+        if (current == desired || current == VM_MMIO_PAGE_COLLISION) {
+            return;
+        }
+        desired = (uintptr_t)dev;
+        if (current != 0u) {
+            MMIO_Device *other = (MMIO_Device *)current;
+            if (other->end >= other->start && other->start <= page_end &&
+                other->end >= page_start) {
+                desired = VM_MMIO_PAGE_COLLISION;
+            }
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &table->devices[slot], &current, desired,
+                memory_order_release, memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void vm_mmio_publish_device(VM *vm, MMIO_Device *dev) {
+    if (!vm || !dev) {
+        return;
+    }
+    if (dev->end >= dev->start) {
+        const uint32_t first_page = dev->start >> VM_MMIO_PAGE_SHIFT;
+        const uint32_t last_page = dev->end >> VM_MMIO_PAGE_SHIFT;
+        for (uint32_t page = first_page; page <= last_page; page++) {
+            vm_mmio_index_page(vm, dev, page);
+        }
+        vm_mmio_set_range_bits(vm, dev->start, dev->end);
+    }
+    /* Also invalidate translated/JIT state when a BAR is disabled. */
     atomic_fetch_add_explicit(&vm->mmio_epoch, 1u, memory_order_release);
 }
 
@@ -80,13 +165,16 @@ static void vm_build_mmio_page_map(VM *vm) {
     for (size_t i = 0; i < VM_MMIO_PAGE_MAP_BYTES; i++) {
         atomic_init(&vm->mmio_page_map[i], 0u);
     }
+    for (uint32_t i = 0u; i < VM_MMIO_RADIX_ENTRIES; i++) {
+        atomic_init(&vm->mmio_page_tables[i], (uintptr_t)0u);
+    }
     atomic_init(&vm->mmio_epoch, 1u);
     for (int i = 0; i < vm->mmio_count; i++) {
-        const MMIO_Device *dev = vm->mmio_devices[i];
+        MMIO_Device *dev = vm->mmio_devices[i];
         if (!dev) {
             continue;
         }
-        vm_mmio_mark_range(vm, dev->start, dev->end);
+        vm_mmio_publish_device(vm, dev);
     }
     vm->mmio_page_map_ready = 1u;
 }
@@ -452,6 +540,11 @@ VM *vm_create(size_t memory_size,
               size_t data_size,
               const ProgramLayout *layout,
               int smp_cores) {
+    if (smp_cores > (int)VM_MAX_CORES) {
+        vm_error("Invalid core count %d; maximum is %u",
+                 smp_cores, VM_MAX_CORES);
+        return NULL;
+    }
     VM *vm = malloc(sizeof(VM));
     if (!vm)
         return NULL;
@@ -468,6 +561,7 @@ VM *vm_create(size_t memory_size,
     atomic_init(&vm->debug_step_requested, false);
     atomic_init(&vm->debug_step_completed, false);
     atomic_init(&vm->debug_step_core, 0u);
+    atomic_init(&vm->jit_code_write_epoch, 1u);
     atomic_init(&vm->ram_write_tracking_active, false);
     if (!vm->cpus) {
         free(vm);
@@ -557,6 +651,26 @@ VM *vm_create(size_t memory_size,
     for (size_t page = 0u; page < vm->ram_page_count; page++) {
         atomic_init(&vm->ram_page_generations[page], 0u);
     }
+    vm->ram_code_pages_bytes = (vm->ram_page_count + 7u) / 8u;
+    vm->ram_code_pages = calloc(vm->ram_code_pages_bytes,
+                                sizeof(*vm->ram_code_pages));
+    if (!vm->ram_code_pages) {
+        free(vm->ram_page_generations);
+        free(vm->memory);
+        pthread_mutex_destroy(&vm->runtime_stats_lock);
+        pthread_mutex_destroy(&vm->shared_lock);
+        free(vm->interrupt_pending_summary);
+        free(vm->interrupt_enable_bitmap);
+        free(vm->interrupt_bitmap);
+        free(vm->core_released);
+        free(vm->cpus);
+        free(vm);
+        vm_error("Couldn't allocate RAM code page bitmap");
+        return NULL;
+    }
+    for (size_t i = 0u; i < vm->ram_code_pages_bytes; i++) {
+        atomic_init(&vm->ram_code_pages[i], 0u);
+    }
 
     size_t fb_base = FB_BASE(memory_size);
 
@@ -565,6 +679,7 @@ VM *vm_create(size_t memory_size,
     if (!vm->fb || !vm->fb_front) {
         free(vm->fb_front);
         free(vm->fb);
+        free(vm->ram_code_pages);
         free(vm->ram_page_generations);
         free(vm->memory);
         pthread_mutex_destroy(&vm->runtime_stats_lock);
@@ -588,6 +703,7 @@ VM *vm_create(size_t memory_size,
             }
             free(vm->fb_front);
             free(vm->fb);
+            free(vm->ram_code_pages);
             free(vm->ram_page_generations);
             free(vm->memory);
             pthread_mutex_destroy(&vm->runtime_stats_lock);
@@ -762,6 +878,13 @@ VM *vm_create(size_t memory_size,
     vm->ps2_mouse_sample_rate = 100u;
     vm->ps2_mouse_resolution = 2u;
     vm->io[PS2_STATUS] = vm->ps2_status;
+    vm->aio = lamp_async_create();
+#if !defined(_WIN32)
+    vm->disk.fd = -1;
+#endif
+    if (!vm->aio) {
+        vm_error("Couldn't initialize async IO backend");
+    }
     vm_debug_init(vm);
     return vm;
 }
@@ -781,6 +904,10 @@ void vm_destroy(VM *vm) {
     disk_close(vm);
     audio_device_shutdown(vm);
     gpu_device_shutdown(vm);
+    if (vm->aio) {
+        lamp_async_destroy(vm->aio);
+        vm->aio = NULL;
+    }
     pthread_mutex_destroy(&vm->runtime_stats_lock);
     pthread_mutex_destroy(&vm->shared_lock);
     for (size_t row = 0; row < FB_HEIGHT; row++) {
@@ -801,6 +928,13 @@ void vm_destroy(VM *vm) {
         free(vm->memory);
     if (vm->ram_page_generations)
         free(vm->ram_page_generations);
+    if (vm->ram_code_pages)
+        free(vm->ram_code_pages);
+    for (uint32_t i = 0u; i < VM_MMIO_RADIX_ENTRIES; i++) {
+        uintptr_t table = atomic_load_explicit(&vm->mmio_page_tables[i],
+                                               memory_order_relaxed);
+        free((VM_MmioPageTable *)table);
+    }
     if (vm->fb)
         free(vm->fb);
     if (vm->fb_front)
@@ -825,6 +959,7 @@ typedef struct {
     const char *net_mode;
     int smp_cores;
     uint32_t cpu_mhz;
+    size_t memory_mb;
     VmExecutionEngine execution_engine;
 } VmCliOptions;
 
@@ -834,6 +969,7 @@ static void vm_cli_options_init(VmCliOptions *options) {
     options->net_mode = "nat";
     options->smp_cores = 1;
     options->cpu_mhz = VM_DEFAULT_CPU_MHZ;
+    options->memory_mb = MEM_SIZE / (1024u * 1024u);
     options->execution_engine = VM_ENGINE_CLASSIC;
 }
 
@@ -855,7 +991,10 @@ static void print_usage(const char *prog) {
     printf("Run options:\n");
     printf("  program.bin              guest program image (default: boot.bin)\n");
     printf("  --bin <file>             legacy spelling for program.bin\n");
-    printf("  --cores, --smp <n>       CPU worker thread count in [1, 64] (default: 1)\n");
+    printf("  --cores, --smp <n>       CPU worker thread count in [1, %u] (default: 1)\n",
+           VM_MAX_CORES);
+    printf("  --memory, -m <MiB>       guest RAM size in [64, 1536] MiB (default: %zu)\n",
+           (size_t)(MEM_SIZE / (1024u * 1024u)));
     printf("  --cpu-mhz <n>            per-vCPU execution cap in [1, 10000] MHz (default: %u)\n",
            VM_DEFAULT_CPU_MHZ);
     printf("  --engine <name>          execution engine: classic, cached, threaded, or jit (default: classic)\n");
@@ -868,7 +1007,8 @@ static int parse_positive_int(const char *s, int *out) {
     char *end = NULL;
     errno = 0;
     long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < 1 || v > 64)
+    if (errno != 0 || end == s || *end != '\0' || v < 1 ||
+        v > (long)VM_MAX_CORES)
         return 0;
     *out = (int)v;
     return 1;
@@ -884,6 +1024,19 @@ static int parse_cpu_mhz(const char *s, uint32_t *out) {
         return 0;
     }
     *out = (uint32_t)value;
+    return 1;
+}
+
+static int parse_memory_mb(const char *s, size_t *out) {
+    char *end = NULL;
+    unsigned long value;
+    errno = 0;
+    value = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || value < 64ul ||
+        value > 1536ul) {
+        return 0;
+    }
+    *out = (size_t)value;
     return 1;
 }
 
@@ -952,7 +1105,14 @@ static int parse_cli_options(int argc, char **argv, VmCliOptions *options) {
             program_path_set = 1;
         } else if (strcmp(argv[i], "--smp") == 0 || strcmp(argv[i], "--cores") == 0) {
             if (i + 1 >= argc || !parse_positive_int(argv[i + 1], &options->smp_cores)) {
-                fprintf(stderr, "Invalid core count. Expected integer in [1, 64].\n");
+                fprintf(stderr, "Invalid core count. Expected integer in [1, %u].\n",
+                        VM_MAX_CORES);
+                return 0;
+            }
+            i++;
+        } else if (strcmp(argv[i], "--memory") == 0 || strcmp(argv[i], "-m") == 0) {
+            if (i + 1 >= argc || !parse_memory_mb(argv[i + 1], &options->memory_mb)) {
+                fprintf(stderr, "Invalid memory size. Expected MiB in [64, 1536].\n");
                 return 0;
             }
             i++;
@@ -996,6 +1156,7 @@ static int parse_cli_options(int argc, char **argv, VmCliOptions *options) {
 static void print_launch_summary(const VmCliOptions *options) {
     VM_RUNTIME_LOG("Launching Lamp VM\n");
     VM_RUNTIME_LOG("  program: %s\n", options->program_path);
+    VM_RUNTIME_LOG("  memory:  %zu MiB\n", options->memory_mb);
     VM_RUNTIME_LOG("  cores:   %d\n", options->smp_cores);
     VM_RUNTIME_LOG("  clock:   %u MHz nominal\n", options->cpu_mhz);
     VM_RUNTIME_LOG("  engine:  %s\n", execution_engine_name(options->execution_engine));
@@ -1093,7 +1254,8 @@ int main(int argc, char **argv) {
                    layout.data_base, layout.data_size,
                    layout.bss_base, layout.bss_size);
 
-    VM *vm = vm_create(MEM_SIZE, program, program_size, data, data_size, &layout, options.smp_cores);
+    const size_t guest_memory_bytes = options.memory_mb * 1024ull * 1024ull;
+    VM *vm = vm_create(guest_memory_bytes, program, program_size, data, data_size, &layout, options.smp_cores);
     if (!vm) {
         fprintf(stderr, "Failed to create VM.\n");
         free(program);
@@ -1110,8 +1272,8 @@ int main(int argc, char **argv) {
     if (options.smp_cores > 1) {
         VM_RUNTIME_LOG("SMP mode enabled: %d cores.\n", options.smp_cores);
     }
-    VM_RUNTIME_LOG("Loaded VM: call stack=%d data stack=%d memory=%lu head=%p\n",
-                   CALL_STACK_SIZE, DATA_STACK_SIZE, MEM_SIZE, (void *)vm->memory);
+    VM_RUNTIME_LOG("Loaded VM: call stack=%d data stack=%d memory=%zu head=%p\n",
+                   CALL_STACK_SIZE, DATA_STACK_SIZE, guest_memory_bytes, (void *)vm->memory);
     init_screen();
     VM_RUNTIME_LOG("VNC preview server enabled.\n");
     vnc_run(vm);

@@ -13,15 +13,17 @@ volatile int g_vfork_irq_probe_remaining[32];
 #define ISR_ARG_REG 31
 #define USER_REGION_BASE_VM 0x02000000u
 #define USER_REGION_TOP_VM  0x03000000u
-#define USER_STACK_LO_VM    0x02FF0000u
-#define USER_STACK_TOP_VM   0x03000000u
+#define USER_HIGH_BASE_VM   0x10000000u
+#define USER_HIGH_TOP_VM    0x7F000000u
 
 static int ip_is_user(vm_addr_t ip) {
-    return ip >= (vm_addr_t)USER_REGION_BASE_VM && ip < (vm_addr_t)USER_REGION_TOP_VM;
+    return (ip >= (vm_addr_t)USER_REGION_BASE_VM && ip < (vm_addr_t)USER_REGION_TOP_VM) ||
+           (ip >= (vm_addr_t)USER_HIGH_BASE_VM && ip < (vm_addr_t)USER_HIGH_TOP_VM);
 }
 
 static int sp_is_user_stack(uint32_t sp) {
-    return sp >= USER_STACK_LO_VM && sp <= USER_STACK_TOP_VM;
+    return (sp >= USER_REGION_BASE_VM && sp <= USER_REGION_TOP_VM) ||
+           (sp >= USER_HIGH_BASE_VM && sp <= USER_HIGH_TOP_VM);
 }
 
 static inline size_t irq_word_index(int core_id, uint32_t int_no) {

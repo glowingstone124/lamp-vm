@@ -14,10 +14,12 @@ the decoded direct-threading baseline, and the experimental native JIT.
 - `threaded` in `src/engines/threaded.c` builds conservative 16-operation
   decoded blocks and executes them with computed goto on Clang/GCC, with a
   portable switch fallback. Unsupported instructions use `cached`.
-- `jit` in `src/engines/jit/jit.c` validates and caches compiled blocks. The
-  current ARM64 Tier-0 backend emits native code for common integer, memory,
-  flags, and direct-control-flow operations; unsupported instructions resume
-  through `cached` at the same guest PC.
+- `jit` in `src/engines/jit/jit.c` validates and caches compiled blocks. Both
+  ARM64 (`arm64-tier1`) and x86-64 (`x86_64-tier1`) Tier-1 backends emit native
+  code for the full hot Polaris integer, immediate bitwise/shift/rotate,
+  division, all load/store widths and indexed forms, all 16 conditional
+  branches, stack/call/return, and sync operations; unsupported instructions
+  resume through `cached` at the same guest PC.
 - `src/engines/interpreter_core.c` contains the single authoritative
   implementation of complete ISA semantics used by `classic`, `cached`, and
   threaded fallback.
@@ -27,9 +29,8 @@ the decoded direct-threading baseline, and the experimental native JIT.
 
 JIT target selection lives in `src/engines/jit/codegen.c`. Its platform-neutral
 contract is implemented by separate `arm64/` and `x86_64/` codegen and memory
-directories, without mixing native emission into the VM loop. The x86-64
-target is currently an explicit unavailable stub, so `--engine jit` safely
-uses `cached` there until lowering is implemented.
+directories, sharing common Fast-TLB/dispatch/stack runtime helpers in
+`src/engines/jit/runtime.c`, without mixing native emission into the VM loop.
 
 ## Current baseline
 
@@ -62,9 +63,10 @@ different in three important ways:
 - the debugger MIPS field is the recent *retired instruction rate*, not a
   benchmark score. It falls while the guest is idle or blocked for an event.
 
-The guest kernel build therefore defaults to `-O2`; its `user_exec.c`
-translation unit temporarily remains at `-O0` because its optimized
-Lamp-target build currently fails the `/bin/sh` ELF-loader path. Device
+The guest kernel build defaults to `-O2`, including `user_exec.c`; the private
+kernel thread integration test builds and boots that configuration. The block
+driver ignores a late completion IRQ while a newer request is still BUSY, and
+keeps request ownership until its submitting waiter consumes completion. Device
 completion must also be event-driven: the disk worker publishes status under
 the disk mutex and raises its interrupt directly, so faster engines cannot
 outrun a periodic host poll or observe an interrupt before the matching
@@ -111,76 +113,73 @@ Keep the computed-goto variant only if an A/B test against the decoded switch
 executor shows a repeatable gain. The current raw switch is already a compiler
 generated jump table.
 
-## Native JIT scratch
+## Native JIT (ARM64 and x86-64 Tier-1)
 
-The JIT is intentionally opt-in with `--engine jit` and keeps the other three
-engines intact. Its two-tier shape is:
+The JIT is opt-in with `--engine jit` and keeps the other three engines intact.
+Both `arm64-tier1` (`src/engines/jit/arm64/`) and `x86_64-tier1`
+(`src/engines/jit/x86_64/`) share the same runtime context
+(`VmJitRuntimeContext` in `src/engines/jit/codegen.h` and `runtime.c`):
 
-1. Tier 0 emits ALU, flags, and direct control flow, while retaining C slow
-   exits for memory, MMIO, atomics, faults, and uncommon instructions.
-2. Target-specific memory entry points specialize identity-mapped RAM and MMU
-   TLB hits, then fall back to the complete CPU-aware helpers on a guard miss.
+- **Expanded hot ISA coverage**: 64-op blocks covering all integer ALU,
+  immediate bitwise/shift/rotate (`ANDI`/`ORI`/`XORI`/`SHLI`/`SHRI`/`ROLI`/`RORI`),
+  unsigned `DIV`/`MOD` (with cold div-by-zero trap stub), all 8 load and 6
+  store widths/indexed forms, all 16 conditional branches (`JZ..RJLE`),
+  `CALL`/`RCALL`/`CALLR`/`RET`, `PUSH`/`POP`, `FENCE`, `PAUSE`, and `CPUID`.
+- **Shared enter/exit trampoline & direct native block chaining**: each vCPU
+  compiles a shared trampoline that saves callee-saved registers once and jumps
+  to `chain_entry`. Direct/indirect block exits probe the 2,048-entry direct-
+  mapped `ctx->dispatch` table and jump natively across blocks up to the
+  1,024-instruction native budget before returning to the VM scheduler.
+- **Inline Fast-TLB & out-of-line cold stubs**: loads, stores, calls, returns,
+  and stack ops probe a 256-entry per-vCPU `ctx->fast_tlb` (16 bytes per entry:
+  `read_vpn`, `write_vpn`, `addend = host_page - guest_vpn_base`) directly in
+  native code. Plain-RAM hits execute with zero C calls; MMIO, unaligned,
+  fault, and compiled-code-page writes (`write_vpn == UINT32_MAX`) branch to
+  out-of-line cold stubs that populate `fast_tlb` and resume.
+- **Block-level guest register caching**: hot guest registers (loop-weighted)
+  are pinned to host registers across the block (6 callee-saved slots
+  `W23..W28` on ARM64; 4 slots `R15, R10, R11, R9` on x86-64, reloading
+  caller-saved slots after cold C calls) with dirty-only writeback.
+- **Backwards flag-liveness & ALU+branch fusion**: a fixed-point liveness pass
+  elides dead `VCPU::flags` materialization, and adjacent ALU+branch pairs fuse
+  into native `ADDS`/`SUBS`+`B.cond` or `CBZ`/`CBNZ` (ARM64) and
+  `ADD`/`SUB`/`CMP`/`TEST`+`Jcc` (x86-64). `last_ip`/`ip` are materialized
+  lazily on cold helper paths and C exits; executed instruction counts are
+  batched between control-flow points.
+- **Reusable per-vCPU code arena**: 2,048 four-way set-associative slots
+  (512 sets x 4 ways, 8 KiB per slot) plus one trampoline slot avoid repeated
+  `mmap`/`munmap` churn across the kernel and BusyBox working set.
 
-The first ARM64 scratch backend is now executable on Apple Silicon and is also
-structured for Linux arm64. It directly lowers `MOV`, `MOVI`, integer
-add/subtract/multiply, immediate arithmetic, compare, Boolean operations,
-variable shifts and rotates, byte/word loads and stores, ZF branches, fences,
-pause, and CPUID. Arithmetic and logic flags are derived directly from ARM64
-NZCV without a C call. Backward direct branches to an instruction in the same
-compiled block become native branches with a 256-instruction budget, so tight
-guest loops do not repeatedly return through the C dispatcher. Loads may
-continue within a compiled block; stores remain block exits so code writes and
-device effects retain a precise boundary.
+Code memory obeys strict W^X on every platform:
 
-Compiled code uses a per-vCPU reusable arena with 1,024 four-way
-set-associative slots. Eviction overwrites a slot in place instead of performing
-one `mmap`/`munmap` pair per basic block. This matters little to a one-block
-microbenchmark but avoids severe compile/evict thrashing across the kernel and
-BusyBox working set.
-
-`codegen.h` is the target-independent dispatch contract. Concrete guest-memory
-entry points live in `arm64/memory_arm64.c` and
-`x86_64/memory_x86_64.c`. The ARM64 implementation handles identity-mapped RAM
-and valid MMU-TLB hits directly, after checking the MMIO-page bitmap and
-framebuffer range; all misses use the existing CPU-aware memory helpers. The
-abstract emitter never embeds a permanent RAM or MMIO host pointer. Pulling
-LLVM into the runtime is not required for this tier.
-
-Code memory must obey W^X:
-
-- macOS arm64 uses `MAP_JIT` and `pthread_jit_write_protect_np`;
+- macOS arm64 uses `MAP_JIT` and `pthread_jit_write_protect_np(0/1)`;
+- macOS x86-64 uses `MAP_JIT` with `PROT_READ | PROT_WRITE` ->
+  `mprotect(PROT_READ | PROT_EXEC)`;
 - Linux emits into writable pages and changes them to RX with `mprotect`;
-- instruction caches are synchronized after emission;
-- pages are never intentionally left writable and executable together.
-
-Architectural `last_ip` and `ip` are committed before every lowered operation.
-Compiled entries execute no more than the native-loop budget plus one block,
-then return to the VM scheduler; indirect control flow, interrupts, HALT,
-atomics, and uncommon operations currently use interpreter fallback.
+- instruction caches are synchronized after emission (`__builtin___clear_cache`);
+- pages are never intentionally left writable and executable together on
+  non-APRR platforms.
 
 ## Invalidation and SMP correctness
 
-When JIT is selected, the VM enables a physical RAM-page generation table.
-CPU stores, successful atomic writes, disk/network/DMA writes, and debugger
-writes publish a release-ordered generation increment for every 4 KiB page
-they touch. Each compiled block records its code-page generation and validates
-it with an acquire load before entry, in addition to the existing raw-byte,
-MMU-epoch, and MMIO-epoch checks. A second validation after native compilation
-prevents a block changed while it was being emitted from entering the cache.
+When JIT is selected, the VM enables a physical RAM-page generation table, a
+lock-free `ram_code_pages` atomic bitmap (1 bit per 4 KiB RAM page), and an
+atomic `jit_code_write_epoch`. CPU stores, successful atomic writes,
+disk/network/DMA writes, and debugger writes publish a release-ordered
+generation increment for every 4 KiB page they touch and bump
+`jit_code_write_epoch` whenever any touched page is marked in `ram_code_pages`.
+Compiling a block marks its physical code page before snapshotting its
+generation and re-checking raw instruction bytes, and compiled code pages never
+get `write_vpn` installed in `fast_tlb` so self-modifying writes always trap
+through the slow path, invalidate `fast_tlb` + `dispatch`, and side-exit
+cleanly.
 
 Current blocks stop at a guest page boundary and require contiguous physical
 instruction bytes, so one recorded physical-page generation covers the whole
-block. If blocks are later allowed to span pages, `VmJitBlock` must record and
-validate every covered physical page. MMU root/control changes and explicit
-TLB invalidation continue to advance the per-core MMU epoch. Dynamic PCI BAR
-relocation is never embedded as a permanent host pointer; MMIO paths retain
-guarded helper exits.
-
-The guest kernel already separates kernel text as RX and data as RW. Its ELF
-loader temporarily makes a segment writable while copying and then restores
-the final ELF permissions. Before enabling a JIT, those page-table changes must
-also issue an explicit guest TLB/code invalidation; relying on identity mapping
-alone is not sufficient.
+block. MMU root/control changes and explicit TLB invalidation advance the
+per-core `mmu_epoch`, and PCI BAR / MMIO changes advance `mmio_epoch`; any
+change to `mmu_epoch`, `mmio_epoch`, or `jit_code_write_epoch` flushes both
+`fast_tlb` and `dispatch` on the vCPU before re-entering native code.
 
 ## Implementation status and gates
 
@@ -189,18 +188,14 @@ alone is not sufficient.
 2. Complete: translated fetch caching, MMU epochs, decoded blocks, and portable
    switch execution.
 3. Complete: computed-goto decoded execution behind `--engine threaded`.
-4. Complete scratch: ARM64 Tier-0 machine-code emitter behind explicit
-   `--engine jit`, W^X code memory, per-vCPU compiled block caches, raw-byte and
-   epoch invalidation, platform memory seams, and cached fallback.
-5. Complete optimization pass: bounded multi-block quanta, native ARM64
-   backedges, inline NZCV flag lowering, guarded ARM64 TLB/plain-RAM paths, and
-   a reusable four-way per-vCPU code arena.
-6. Complete: physical page-generation invalidation across CPU, atomic,
-   DMA/device, and debugger writes, with build-time and entry-time JIT guards.
-7. Next: use real-guest profiles to choose the next ISA operations or trace
-   shape to lower; add a generation vector before permitting multi-page blocks.
-8. Required for every new backend: run all selftests and differential
-   instruction/state tests, then boot the full kernel on macOS and Linux.
+4. Complete: ARM64 Tier-1 (`arm64-tier1`) and x86-64 Tier-1 (`x86_64-tier1`)
+   native JIT backends with shared Fast-TLB, trampoline + native block
+   chaining, block register caching, backwards flag liveness & ALU+branch
+   fusion, hot call/ret/push/pop/immediate lowering, strict W^X code memory,
+   and `ram_code_pages` / `jit_code_write_epoch` SMP-safe SMC invalidation.
+5. Required for every backend change: run all selftests and differential
+   instruction/state tests, then boot the full kernel + BusyBox + WM across
+   single-core and SMP configurations.
 
 No engine becomes the default until it passes the interpreter's conformance
 suite and shows a stable real-guest improvement, not just a dispatch-only

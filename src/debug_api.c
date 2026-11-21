@@ -97,7 +97,7 @@ lamp_debug_status_t lamp_debug_create_from_file(
     if (!config || !program_path || !out_vm ||
         config->struct_size < sizeof(*config) ||
         config->abi_version != LAMP_DEBUG_ABI_VERSION ||
-        config->core_count == 0u || config->core_count > 64u ||
+        config->core_count == 0u || config->core_count > VM_MAX_CORES ||
         config->execution_engine > LAMP_DEBUG_ENGINE_JIT) {
         lamp_debug_set_error(NULL, "invalid debugger configuration");
         return LAMP_DEBUG_INVALID_ARGUMENT;
@@ -152,9 +152,15 @@ lamp_debug_status_t lamp_debug_create_from_file(
      * directly to the host process stdout. */
     handle->vm->serial_capture_enabled = 1;
     init_ivt(handle->vm);
-    if (ether_backend_null_create(&backend) == 0) {
-        (void)ether_init(handle->vm, &backend);
+    const char *network = getenv("LAMP_NET_BACKEND");
+    int net_result = network && strcmp(network, "nat") == 0 ?
+        ether_backend_nat_create(&backend) : ether_backend_null_create(&backend);
+    if (net_result != 0 || ether_init(handle->vm, &backend) != 0) {
+        vm_destroy(handle->vm); free(handle);
+        lamp_debug_set_error(NULL, "failed to initialize network backend");
+        return LAMP_DEBUG_IO_ERROR;
     }
+
     if (disk_path && disk_path[0] != '\0') {
         disk_init(handle->vm, disk_path);
         if (atomic_is_vm_panicked(handle->vm)) {

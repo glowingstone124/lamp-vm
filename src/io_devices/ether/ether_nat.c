@@ -21,20 +21,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <poll.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #define NAT_MTU       2048
 #define NAT_TCP_MAX   32
-#define NAT_UDP_MAX   16
+#define NAT_UDP_MAX   32
 #define NAT_TCP_MSS   1460
 #define NAT_RX_QUEUE_LEN 16
-
-enum {
-    NAT_CONNECT_TIMEOUT_MS = 1000,
-    NAT_SEND_TIMEOUT_MS = 1000,
-    NAT_IMMEDIATE_RX_WAIT_MS = 100
-};
+#define NAT_TCP_RETRY_MS 1000u
 
 /* Ethernet header */
 typedef struct __attribute__((packed)) {
@@ -60,58 +57,50 @@ typedef struct __attribute__((packed)) {
     uint16_t csum, id, seq;
 } icmp_echo_t;
 
-enum { NAT_TCP_CLOSED, NAT_TCP_SYNSENT, NAT_TCP_CONNECTED, NAT_TCP_CLOSING };
+enum { NAT_TCP_CLOSED, NAT_TCP_SYNSENT, NAT_TCP_CONNECTED };
+#define NAT_FORWARD_MAX 8
+#define NAT_UDP_PAYLOAD 1472
 
 typedef struct {
     int fd;
-    uint8_t state;
-    uint32_t guest_ip;
-    uint16_t guest_port;
-    uint16_t host_port;
-    uint32_t remote_ip;
-    uint16_t remote_port;
-    uint32_t guest_seq, remote_seq;
-    uint32_t guest_ack, remote_ack;
-    uint8_t guest_mac[6];
-    uint8_t tx_buf[NAT_MTU];
-    int tx_len;
-    uint8_t rx_buf[NAT_MTU];
+    uint8_t state, inbound, syn_acked, guest_fin, host_eof, fin_sent, fin_acked, host_blocked;
+    uint32_t guest_ip, remote_ip;
+    uint16_t guest_port, remote_port, guest_mss, guest_window;
+    uint32_t guest_seq, guest_ack, remote_seq, remote_ack, remote_isn;
+    uint32_t flight_seq, flight_flags, retries;
+    uint64_t flight_at, activity_at;
+    uint8_t guest_mac[6], rx_buf[NAT_TCP_MSS];
     int rx_len;
 } tcp_conn_t;
-
 typedef struct {
-    int fd;
-    uint32_t guest_ip;
-    uint16_t guest_port;
-    uint16_t host_port;
-    uint32_t remote_ip;
-    uint16_t remote_port;
+    int fd, owned;
+    uint32_t guest_ip, remote_ip, real_ip;
+    uint16_t guest_port, remote_port, real_port;
+    uint64_t activity_at;
     uint8_t guest_mac[6];
-    uint8_t rx_buf[NAT_MTU];
-    int rx_len;
-    struct sockaddr_in rx_from;
-    socklen_t rx_from_len;
 } udp_map_t;
-
-typedef struct {
-    uint16_t len;
-    uint8_t data[NAT_MTU];
-} nat_rx_frame_t;
-
+typedef struct { int fd, protocol; uint16_t host_port, guest_port; } nat_forward_t;
+typedef struct { uint16_t len; uint8_t data[NAT_MTU]; } nat_rx_frame_t;
 typedef struct {
     uint8_t mac[6];
     nat_rx_frame_t rx_queue[NAT_RX_QUEUE_LEN];
-    uint32_t rx_head;
-    uint32_t rx_tail;
-    uint32_t rx_count;
-
+    uint32_t rx_head, rx_tail, rx_count;
     tcp_conn_t tcp[NAT_TCP_MAX];
     udp_map_t udp[NAT_UDP_MAX];
-
-    /* gateway info */
-    uint32_t gw_ip, guest_ip, dns_ip, netmask;
+    nat_forward_t forwards[NAT_FORWARD_MAX];
+    uint32_t forward_count, sequence;
+    uint32_t gw_ip, guest_ip, dns_ip, netmask, dns_real_ip;
+    uint16_t dns_real_port;
     uint8_t gw_mac[6];
 } nat_state_t;
+static uint16_t nat_get16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+static uint32_t nat_get32(const uint8_t *p) { return ((uint32_t)nat_get16(p) << 16) | nat_get16(p + 2); }
+static void nat_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void nat_put32(uint8_t *p, uint32_t v) { nat_put16(p, (uint16_t)(v >> 16)); nat_put16(p + 2, (uint16_t)v); }
+static uint64_t nat_now_ms(void) {
+    struct timespec ts; if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 /* ---- checksum ---- */
 static uint32_t cksum_add(const void *data, int len, uint32_t sum) {
@@ -126,7 +115,7 @@ static uint32_t cksum_add(const void *data, int len, uint32_t sum) {
 
     if (len > 0) {
         uint16_t w = 0;
-        memcpy(&w, p, sizeof(w));
+        memcpy(&w, p, 1u);
         sum += w;
     }
     return sum;
@@ -144,8 +133,7 @@ static uint16_t cksum(const void *data, int len, uint32_t start) {
 }
 
 static uint16_t ip_cksum(const uint8_t *iphdr) {
-    const struct ip *ip = (struct ip *) iphdr;
-    return cksum(iphdr, ip->ip_hl * 4, 0);
+    return cksum(iphdr, (iphdr[0] & 15u) * 4u, 0);
 }
 
 typedef struct __attribute__((packed)) {
@@ -247,630 +235,495 @@ static int nat_handle_arp(nat_state_t *ns, const uint8_t *frame, int len,
 static int nat_handle_icmp(nat_state_t *ns, const eth_hdr_t *eth,
                            const uint8_t *iphdr, int ip_len,
                            uint8_t *out, int *out_len) {
-    struct ip *ip = (struct ip *) iphdr;
-    icmp_echo_t *icmp = (icmp_echo_t *) (iphdr + ip->ip_hl * 4);
-    int icmp_len = ip_len - ip->ip_hl * 4;
-    if (icmp_len < 8 || icmp->type != 8) return 0; /* only echo request */
-
-    /* Build reply */
-    eth_hdr_t *eth_out = (eth_hdr_t *) out;
-    memcpy(eth_out->dst, eth->src, 6);
-    memcpy(eth_out->src, ns->gw_mac, 6);
-    eth_out->ethertype = htons(0x0800);
-
-    struct ip *ip_out = (struct ip *) (out + sizeof(eth_hdr_t));
-    int rip_len = sizeof(struct ip) + icmp_len;
-    memcpy(ip_out, ip, rip_len);
-    ip_out->ip_len = htons((uint16_t)rip_len);
-    ip_out->ip_src.s_addr = ip->ip_dst.s_addr;
-    ip_out->ip_dst.s_addr = ip->ip_src.s_addr;
-    ip_out->ip_sum = 0;
-    ip_out->ip_sum = ip_cksum((uint8_t *) ip_out);
-
-    icmp_echo_t *icmp_out = (icmp_echo_t *) ((uint8_t *) ip_out + sizeof(struct ip));
-    icmp_out->type = 0;
-    icmp_out->csum = 0;
-    icmp_out->csum = cksum(icmp_out, icmp_len, 0);
-
-    *out_len = sizeof(eth_hdr_t) + rip_len;
-    return 1;
+    unsigned header = (iphdr[0] & 15u) * 4u;
+    int length = ip_len - (int)header;
+    const uint8_t *icmp = iphdr + header;
+    if (length < 8 || icmp[0] != 8 || icmp[1] || cksum(icmp, length, 0)) return 0;
+    memcpy(out, eth->src, 6); memcpy(out + 6, ns->gw_mac, 6); nat_put16(out + 12, 0x0800);
+    uint8_t *ip = out + 14; memset(ip, 0, 20); ip[0] = 0x45; ip[8] = 64; ip[9] = IPPROTO_ICMP;
+    nat_put16(ip + 2, (uint16_t)(length + 20)); memcpy(ip + 12, iphdr + 16, 4); memcpy(ip + 16, iphdr + 12, 4);
+    uint16_t sum = ip_cksum(ip); memcpy(ip + 10, &sum, 2);
+    memcpy(ip + 20, icmp, (size_t)length); ip[20] = 0; ip[22] = ip[23] = 0;
+    sum = cksum(ip + 20, length, 0); memcpy(ip + 22, &sum, 2);
+    *out_len = 34 + length; return 1;
 }
 
 /* ---- helpers for TCP/UDP NAT ---- */
-static void nat_build_ipv4_base(uint8_t *out,
-                                const uint8_t *dst_mac,
-                                const uint8_t *src_mac,
-                                uint32_t src_ip,
-                                uint32_t dst_ip,
-                                uint8_t proto,
-                                int transport_len) {
-    eth_hdr_t *eth_out = (eth_hdr_t *) out;
-    memcpy(eth_out->dst, dst_mac, 6);
-    memcpy(eth_out->src, src_mac, 6);
-    eth_out->ethertype = htons(0x0800);
-    struct ip *ip = (struct ip *) (out + sizeof(eth_hdr_t));
-    memset(ip, 0, sizeof(*ip));
-
-    ip->ip_hl = 5;
-    ip->ip_v = 4;
-    ip->ip_len = htons((uint16_t)(sizeof(struct ip) + transport_len));
-    ip->ip_ttl = 64;
-    ip->ip_p = proto;
-    ip->ip_src.s_addr = htonl(src_ip);
-    ip->ip_dst.s_addr = htonl(dst_ip);
-    ip->ip_sum = 0;
-    ip->ip_sum = ip_cksum((uint8_t *) ip);
+static void nat_build_ipv4_base(uint8_t *out, const uint8_t *dst_mac, const uint8_t *src_mac,
+    uint32_t src, uint32_t dst, uint8_t proto, int transport_len) {
+    memcpy(out, dst_mac, 6); memcpy(out + 6, src_mac, 6); nat_put16(out + 12, 0x0800);
+    uint8_t *ip = out + 14; memset(ip, 0, 20);
+    ip[0] = 0x45; ip[8] = 64; ip[9] = proto;
+    nat_put16(ip + 2, (uint16_t)(20 + transport_len)); nat_put32(ip + 12, src); nat_put32(ip + 16, dst);
+    uint16_t sum = ip_cksum(ip); memcpy(ip + 10, &sum, 2);
 }
-
-static void nat_build_ip_eth(uint8_t *out,
-                             const uint8_t *dst_mac,
-                             const uint8_t *src_mac,
-                             uint32_t src_ip,
-                             uint32_t dst_ip,
-                             uint8_t proto,
-                             const void *transport,
-                             int transport_len) {
-    nat_build_ipv4_base(out, dst_mac, src_mac, src_ip, dst_ip, proto, transport_len);
-    uint8_t *seg = out + sizeof(eth_hdr_t) + sizeof(struct ip);
-    memcpy(seg, transport, (size_t)transport_len);
-
-    if (proto == IPPROTO_TCP && transport_len >= (int)sizeof(struct tcphdr)) {
-        struct tcphdr *tcp = (struct tcphdr *)seg;
-        tcp->th_sum = 0;
-        tcp->th_sum = transport_cksum(src_ip, dst_ip, proto, seg, transport_len);
-    } else if (proto == IPPROTO_UDP && transport_len >= (int)sizeof(struct udphdr)) {
-        struct udphdr *udp = (struct udphdr *)seg;
-        udp->uh_sum = 0;
-        udp->uh_sum = transport_cksum(src_ip, dst_ip, proto, seg, transport_len);
+static void nat_build_ip_eth(uint8_t *out, const uint8_t *dst_mac, const uint8_t *src_mac,
+    uint32_t src, uint32_t dst, uint8_t proto, const void *transport, int length) {
+    nat_build_ipv4_base(out, dst_mac, src_mac, src, dst, proto, length);
+    uint8_t *p = out + 34; memcpy(p, transport, (size_t)length);
+    if ((proto == IPPROTO_TCP && length >= 20) || (proto == IPPROTO_UDP && length >= 8)) {
+        unsigned at = proto == IPPROTO_TCP ? 16u : 6u; p[at] = p[at + 1] = 0;
+        uint16_t sum = transport_cksum(src, dst, proto, p, length);
+        if (proto == IPPROTO_UDP && !sum) sum = 65535u;
+        memcpy(p + at, &sum, 2);
     }
 }
 
-/* ---- TCP NAT ---- */
-static tcp_conn_t *nat_tcp_find_by_guest(nat_state_t *ns, uint16_t guest_port) {
-    for (int i = 0; i < NAT_TCP_MAX; i++)
-        if (ns->tcp[i].state != NAT_TCP_CLOSED && ns->tcp[i].guest_port == guest_port)
-            return &ns->tcp[i];
+static tcp_conn_t *nat_tcp_find(nat_state_t *ns, uint32_t guest, uint16_t port, uint32_t remote, uint16_t rport) {
+    for (unsigned i = 0; i < NAT_TCP_MAX; i++) {
+        tcp_conn_t *c = &ns->tcp[i];
+        if (c->state && c->guest_ip == guest && c->guest_port == port && c->remote_ip == remote && c->remote_port == rport) return c;
+    }
     return NULL;
 }
-
-static tcp_conn_t *nat_tcp_alloc(nat_state_t *ns) {
-    for (int i = 0; i < NAT_TCP_MAX; i++)
-        if (ns->tcp[i].state == NAT_TCP_CLOSED) return &ns->tcp[i];
-    return NULL;
-}
-
 static void nat_tcp_close(tcp_conn_t *c) {
     if (c->fd >= 0) close(c->fd);
-    memset(c, 0, sizeof(*c));
-    c->fd = -1;
-    c->state = NAT_TCP_CLOSED;
+    memset(c, 0, sizeof(*c)); c->fd = -1;
 }
-
-static int nat_tcp_wait_writable(int fd, int timeout_ms) {
-    fd_set wfds;
-    struct timeval tv;
-
-    FD_ZERO(&wfds);
-    FD_SET(fd, &wfds);
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int rc = select(fd + 1, NULL, &wfds, NULL, &tv);
-    return (rc > 0 && FD_ISSET(fd, &wfds)) ? 0 : -1;
-}
-
-static int nat_tcp_wait_readable(int fd, int timeout_ms) {
-    fd_set rfds;
-    struct timeval tv;
-
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int rc = select(fd + 1, &rfds, NULL, NULL, &tv);
-    return (rc > 0 && FD_ISSET(fd, &rfds)) ? 0 : -1;
-}
-
-static int nat_tcp_finish_connect(tcp_conn_t *c, int timeout_ms) {
-    int soerr = 0;
-    socklen_t len = sizeof(soerr);
-
-    if (c->state == NAT_TCP_CONNECTED) return 0;
-    if (c->state != NAT_TCP_SYNSENT) return -1;
-    if (nat_tcp_wait_writable(c->fd, timeout_ms) < 0) return -1;
-    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &len) < 0) return -1;
-    if (soerr != 0) {
-        errno = soerr;
-        return -1;
+static tcp_conn_t *nat_tcp_alloc(nat_state_t *ns) {
+    uint64_t now = nat_now_ms();
+    for (unsigned i = 0; i < NAT_TCP_MAX; i++) {
+        tcp_conn_t *c = &ns->tcp[i];
+        if (!c->state) return c;
+        if ((c->fin_acked && c->guest_fin) ||
+            now - c->activity_at >= ((c->guest_fin || c->host_eof) ? 60000u : 300000u)) {
+            nat_tcp_close(c);
+            return c;
+        }
     }
-    c->state = NAT_TCP_CONNECTED;
+    return NULL;
+}
+static int nat_socket_setup(int fd) {
+    if (nat_set_nonblock(fd) < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     return 0;
 }
-
-static int nat_tcp_send_all(tcp_conn_t *c, const uint8_t *payload, int len) {
-    int sent_total = 0;
-
-    while (sent_total < len) {
-        ssize_t sent;
-        if (nat_tcp_wait_writable(c->fd, NAT_SEND_TIMEOUT_MS) < 0) break;
-        sent = send(c->fd, payload + sent_total, (size_t)(len - sent_total), 0);
-        if (sent > 0) {
-            sent_total += (int)sent;
-            continue;
-        }
-        if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            continue;
-        }
-        break;
-    }
-    return sent_total;
+static int nat_ready(int fd, short events) {
+    struct pollfd p = {.fd = fd, .events = events};
+    int rc = poll(&p, 1, 0);
+    if (rc < 0) return errno == EINTR ? 0 : -1;
+    return rc > 0 && (p.revents & (events | POLLERR | POLLHUP | POLLNVAL)) ? 1 : 0;
 }
-
-static int nat_handle_tcp(nat_state_t *ns, const uint8_t *frame, int len,
-                          const eth_hdr_t *eth, const struct ip *ip,
-                          uint8_t *out, int *out_len) {
-    (void)frame;
-    (void)len;
-    int ip_hdr_len = ip->ip_hl * 4;
-    int tcp_len = ntohs(ip->ip_len) - ip_hdr_len;
-    if (tcp_len < 20) return 0;
-    struct tcphdr *tcp = (struct tcphdr *) ((const uint8_t *) ip + ip_hdr_len);
-    uint16_t guest_port = ntohs(tcp->th_sport);
-    uint32_t remote_ip = ntohl(ip->ip_dst.s_addr);
-    uint16_t remote_port = ntohs(tcp->th_dport);
-
-    /* Handle SYN: new connection */
-    if ((tcp->th_flags & TH_SYN) && !(tcp->th_flags & TH_ACK)) {
-        tcp_conn_t *c = nat_tcp_alloc(ns);
-        if (!c) return 0; /* table full */
-
+static int nat_tcp_finish_connect(tcp_conn_t *c) {
+    if (c->state == NAT_TCP_CONNECTED) return 1;
+    int ready = nat_ready(c->fd, POLLOUT), error = 0;
+    if (ready <= 0) return ready;
+    socklen_t len = sizeof(error);
+    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0) return errno == EINTR ? 0 : -1;
+    if (error == EINPROGRESS || error == EALREADY) return 0;
+    if (error) { errno = error; return -1; }
+    c->state = NAT_TCP_CONNECTED; return 1;
+}
+static int nat_tcp_send_some(tcp_conn_t *c, const uint8_t *data, int len) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    ssize_t n = send(c->fd, data, (size_t)len, flags);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return n > 0 ? (int)n : -1;
+}
+static int nat_tcp_segment(nat_state_t *ns, tcp_conn_t *c, uint32_t seq, uint8_t flags,
+    const uint8_t *data, int length, uint8_t *out, int *out_len) {
+    uint8_t p[NAT_MTU]; unsigned header = flags & TH_SYN ? 24u : 20u;
+    memset(p, 0, header); nat_put16(p, c->remote_port); nat_put16(p + 2, c->guest_port);
+    nat_put32(p + 4, seq); nat_put32(p + 8, c->guest_ack);
+    p[12] = (uint8_t)((header / 4u) << 4); p[13] = flags;
+    nat_put16(p + 14, c->host_blocked ? 0u : 65535u);
+    if (header == 24u) { p[20] = 2; p[21] = 4; nat_put16(p + 22, NAT_TCP_MSS); }
+    if (length) memcpy(p + header, data, (size_t)length);
+    nat_build_ip_eth(out, c->guest_mac, ns->gw_mac, c->remote_ip, c->guest_ip, IPPROTO_TCP, p, (int)header + length);
+    *out_len = 34 + (int)header + length; return 1;
+}
+static int nat_tcp_ack(nat_state_t *ns, tcp_conn_t *c, uint8_t *out, int *size) {
+    return nat_tcp_segment(ns, c, c->remote_seq, TH_ACK, NULL, 0, out, size);
+}
+static int nat_tcp_flight(nat_state_t *ns, tcp_conn_t *c, uint8_t flags, uint8_t *out, int *size) {
+    c->flight_seq = c->remote_seq; c->flight_flags = flags; c->flight_at = nat_now_ms(); c->retries = 0;
+    c->remote_seq += (uint32_t)c->rx_len + ((flags & (TH_SYN | TH_FIN)) ? 1u : 0u);
+    if (flags & TH_FIN) c->fin_sent = 1;
+    return nat_tcp_segment(ns, c, c->flight_seq, flags, c->rx_buf, c->rx_len, out, size);
+}
+static void nat_tcp_apply_ack(tcp_conn_t *c, uint32_t ack) {
+    if ((int32_t)(ack - c->remote_ack) <= 0 || (int32_t)(c->remote_seq - ack) < 0) return;
+    uint32_t consumed = ack - c->flight_seq;
+    if (c->flight_flags && c->rx_len && consumed) {
+        if (consumed > (uint32_t)c->rx_len) consumed = (uint32_t)c->rx_len;
+        c->rx_len -= (int)consumed; memmove(c->rx_buf, c->rx_buf + consumed, (size_t)c->rx_len);
+        c->flight_seq += consumed;
+    }
+    c->remote_ack = ack; c->flight_at = nat_now_ms(); c->retries = 0;
+    if (ack == c->remote_seq) {
+        if (c->flight_flags & TH_SYN) c->syn_acked = 1;
+        if (c->flight_flags & TH_FIN) c->fin_acked = 1;
+        c->flight_flags = 0; c->rx_len = 0;
+    }
+}
+static int nat_tcp_drive(nat_state_t *ns, tcp_conn_t *c, uint8_t *out, int *size) {
+    uint64_t now = nat_now_ms();
+    if (c->state == NAT_TCP_SYNSENT) {
+        int connected = now - c->activity_at >= 10000u ? -1 : nat_tcp_finish_connect(c);
+        if (connected < 0) {
+            nat_tcp_segment(ns, c, 0, TH_RST | TH_ACK, NULL, 0, out, size); nat_tcp_close(c); return 1;
+        }
+        if (!connected) return 0;
+    }
+    if (now - c->activity_at >= ((c->guest_fin || c->host_eof) ? 60000u : 300000u)) { nat_tcp_close(c); return 0; }
+    /* The guest can resume sending before it ACKs data in the other direction. */
+    if (c->syn_acked && c->host_blocked && nat_ready(c->fd, POLLOUT) > 0) {
+        c->host_blocked = 0;
+        return nat_tcp_ack(ns, c, out, size);
+    }
+    if (c->flight_flags) {
+        if (c->rx_len && !c->guest_window) {
+            if (now - c->flight_at < NAT_TCP_RETRY_MS) return 0;
+            c->flight_at = now;
+            return nat_tcp_segment(ns, c, c->flight_seq, TH_ACK, c->rx_buf, 1, out, size);
+        }
+        unsigned shift = c->retries < 3u ? c->retries : 3u;
+        if (now - c->flight_at < (NAT_TCP_RETRY_MS << shift)) return 0;
+        if (c->retries >= 5u) {
+            nat_tcp_segment(ns, c, c->remote_seq, TH_RST | TH_ACK, NULL, 0, out, size); nat_tcp_close(c); return 1;
+        }
+        c->flight_at = now; c->retries++;
+        int len = c->rx_len < c->guest_window ? c->rx_len : c->guest_window;
+        return nat_tcp_segment(ns, c, c->flight_seq, (uint8_t)c->flight_flags, c->rx_buf, len, out, size);
+    }
+    if (!c->syn_acked) return nat_tcp_flight(ns, c, c->inbound ? TH_SYN : TH_SYN | TH_ACK, out, size);
+    if (c->fin_acked && c->guest_fin) { nat_tcp_close(c); return 0; }
+    if (!c->host_eof && !c->guest_window && now - c->flight_at >= NAT_TCP_RETRY_MS) {
+        c->flight_at = now;
+        return nat_tcp_segment(ns, c, c->remote_seq - 1u, TH_ACK, c->rx_buf, 1, out, size);
+    }
+    if (!c->host_eof && c->guest_window) {
+        unsigned amount = c->guest_window < c->guest_mss ? c->guest_window : c->guest_mss;
+        if (amount > NAT_TCP_MSS) amount = NAT_TCP_MSS;
+        ssize_t n = recv(c->fd, c->rx_buf, amount, 0);
+        if (n > 0) { c->rx_len = (int)n; c->activity_at = now; return nat_tcp_flight(ns, c, TH_ACK | TH_PUSH, out, size); }
+        if (n == 0) c->host_eof = 1;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            nat_tcp_segment(ns, c, c->remote_seq, TH_RST | TH_ACK, NULL, 0, out, size); nat_tcp_close(c); return 1;
+        }
+    }
+    if (c->host_eof && !c->fin_sent) return nat_tcp_flight(ns, c, TH_ACK | TH_FIN, out, size);
+    return 0;
+}
+static uint16_t nat_tcp_mss(const uint8_t *tcp, unsigned header) {
+    unsigned result = 536;
+    for (unsigned i = 20; i < header;) {
+        unsigned kind = tcp[i]; if (!kind) break; if (kind == 1) { i++; continue; }
+        if (i + 1 >= header || tcp[i + 1] < 2 || tcp[i + 1] > header - i) break;
+        if (kind == 2 && tcp[i + 1] == 4) { result = nat_get16(tcp + i + 2); if (result < 64) result = 64; if (result > NAT_TCP_MSS) result = NAT_TCP_MSS; }
+        i += tcp[i + 1];
+    }
+    return (uint16_t)result;
+}
+static int nat_handle_tcp(nat_state_t *ns, const uint8_t *frame, int len, const eth_hdr_t *eth,
+    const struct ip *ip_pointer, uint8_t *out, int *size) {
+    (void)frame; (void)len;
+    const uint8_t *ip = (const uint8_t *)ip_pointer;
+    unsigned ihl = (ip[0] & 15u) * 4u, total = nat_get16(ip + 2);
+    if (total < ihl + 20u) return 0;
+    const uint8_t *p = ip + ihl; unsigned header = (p[12] >> 4) * 4u;
+    if (header < 20u || header > total - ihl) return 0;
+    uint32_t guest = nat_get32(ip + 12), remote = nat_get32(ip + 16), seq = nat_get32(p + 4), ack = nat_get32(p + 8);
+    uint16_t port = nat_get16(p), rport = nat_get16(p + 2); uint8_t flags = p[13];
+    tcp_conn_t *c = nat_tcp_find(ns, guest, port, remote, rport);
+    if ((flags & (TH_SYN | TH_ACK)) == TH_SYN) {
+        if (c) {
+            if (c->guest_seq != seq) return 0;
+            if (c->state == NAT_TCP_SYNSENT) return 0;
+            return nat_tcp_segment(ns, c, c->remote_isn, TH_SYN | TH_ACK, NULL, 0, out, size);
+        }
+        c = nat_tcp_alloc(ns); if (!c) return 0;
+        memset(c, 0, sizeof(*c)); c->fd = -1; c->state = NAT_TCP_SYNSENT;
+        c->guest_ip = guest; c->guest_port = port; c->remote_ip = remote; c->remote_port = rport;
+        c->guest_seq = seq; c->guest_ack = seq + 1u; c->guest_mss = nat_tcp_mss(p, header);
+        c->guest_window = nat_get16(p + 14); c->activity_at = nat_now_ms();
+        c->remote_isn = c->remote_seq = c->remote_ack = (ns->sequence += 0x10001u);
+        memcpy(c->guest_mac, eth->src, 6);
         c->fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (c->fd < 0) return 0;
-        nat_set_nonblock(c->fd);
-
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(remote_ip == ns->gw_ip ? nat_make_ip(127, 0, 0, 1) : remote_ip),
-        .sin_port = htons(remote_port)
-    };
-        int rc = connect(c->fd, (struct sockaddr *) &addr, sizeof(addr));
-        if (rc < 0 && errno != EINPROGRESS) {
-            close(c->fd);
-            return 0;
+        uint32_t connect_ip = remote == ns->gw_ip ? 0x7F000001u : remote;
+        uint16_t connect_port = rport;
+        if (remote == ns->dns_ip && rport == 53u) {
+            connect_ip = ns->dns_real_ip;
+            connect_port = ns->dns_real_port;
         }
-
-        c->state = NAT_TCP_SYNSENT;
-        c->guest_ip = ntohl(ip->ip_src.s_addr);
-        c->guest_port = guest_port;
-        c->remote_ip = remote_ip;
-        c->remote_port = remote_port;
-        c->guest_seq = ntohl(tcp->th_seq);
-        c->guest_ack = c->guest_seq + 1;
-        c->remote_seq = 0x10000000u;
-        memcpy(c->guest_mac, eth->src, sizeof(c->guest_mac));
-        /* Send SYN-ACK back to guest */
-        struct tcphdr synack = {0};
-        synack.th_sport = tcp->th_dport;
-        synack.th_dport = tcp->th_sport;
-        synack.th_seq = htonl(c->remote_seq);
-        synack.th_ack = htonl(c->guest_ack);
-        synack.th_flags = TH_SYN | TH_ACK;
-        synack.th_off = 5;
-        synack.th_win = htons(65535);
-        nat_build_ip_eth(out, eth->src, ns->gw_mac,
-                         remote_ip, c->guest_ip,
-                         IPPROTO_TCP, &synack, sizeof(synack));
-        struct ip *ip_out = (struct ip *) (out + sizeof(eth_hdr_t));
-        struct tcphdr *tcp_out = (struct tcphdr *) (out + sizeof(eth_hdr_t) + sizeof(struct ip));
-        uint16_t plen = htons(sizeof(struct tcphdr));
-        tcp_out->th_sum = 0;
-        tcp_out->th_sum = cksum(tcp_out, sizeof(*tcp_out),
-                                cksum(&ip_out->ip_src, 8, IPPROTO_TCP + ntohs(plen)));
-        ip_out->ip_len = htons(sizeof(struct ip) + sizeof(struct tcphdr));
-        ip_out->ip_sum = 0;
-        ip_out->ip_sum = ip_cksum((uint8_t *) ip_out);
-        *out_len = sizeof(eth_hdr_t) + sizeof(struct ip) + sizeof(struct tcphdr);
-        c->remote_seq++;
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(connect_port),
+            .sin_addr.s_addr = htonl(connect_ip)};
+        int rc = c->fd < 0 || nat_socket_setup(c->fd) < 0 ? -1 : connect(c->fd, (struct sockaddr *)&address, sizeof(address));
+        if (rc < 0 && (c->fd < 0 || errno != EINPROGRESS)) {
+            nat_tcp_segment(ns, c, 0, TH_RST | TH_ACK, NULL, 0, out, size); nat_tcp_close(c); return 1;
+        }
+        if (!rc) c->state = NAT_TCP_CONNECTED;
+        return nat_tcp_drive(ns, c, out, size);
+    }
+    if (!c) {
+        if (flags & TH_RST) return 0;
+        uint8_t rst[20];
+        memset(rst, 0, sizeof(rst));
+        nat_put16(rst, rport); nat_put16(rst + 2, port);
+        rst[12] = 0x50;
+        if (flags & TH_ACK) {
+            rst[13] = TH_RST;
+            nat_put32(rst + 4, ack);
+        } else {
+            unsigned payload_len = total - ihl - header;
+            rst[13] = TH_RST | TH_ACK;
+            nat_put32(rst + 8, seq + payload_len + ((flags & TH_SYN) ? 1u : 0u) + ((flags & TH_FIN) ? 1u : 0u));
+        }
+        nat_build_ip_eth(out, eth->src, ns->gw_mac, remote, guest, IPPROTO_TCP, rst, (int)sizeof(rst));
+        *size = 54;
         return 1;
     }
-
-    /* Handle data/ACK on existing connection */
-    tcp_conn_t *c = nat_tcp_find_by_guest(ns, guest_port);
-    if (!c || (c->state != NAT_TCP_CONNECTED && c->state != NAT_TCP_SYNSENT)) return 0;
-
-    if (tcp->th_flags & TH_ACK) {
-        c->remote_ack = ntohl(tcp->th_ack);
+    c->activity_at = nat_now_ms();
+    if (flags & TH_RST) { if (seq == c->guest_ack || !c->syn_acked) nat_tcp_close(c); return 0; }
+    if (c->state == NAT_TCP_SYNSENT) {
+        int ready = nat_tcp_finish_connect(c);
+        if (ready < 0) { nat_tcp_segment(ns, c, 0, TH_RST | TH_ACK, NULL, 0, out, size); nat_tcp_close(c); return 1; }
+        if (!ready) return 0;
     }
-
-    if (tcp->th_flags & TH_FIN) {
-        /* Send FIN-ACK, close */
-        struct tcphdr finack = {0};
-        finack.th_sport = htons(c->remote_port);
-        finack.th_dport = htons(guest_port);
-        finack.th_seq = htonl(c->remote_seq);
-        finack.th_ack = htonl(ntohl(tcp->th_seq) + 1);
-        finack.th_flags = TH_FIN | TH_ACK;
-        finack.th_off = 5;
-        finack.th_win = htons(65535);
-        nat_build_ip_eth(out, eth->src, ns->gw_mac,
-                         c->remote_ip, c->guest_ip,
-                         IPPROTO_TCP, &finack, sizeof(finack));
-        *out_len = sizeof(eth_hdr_t) + sizeof(struct ip) + sizeof(struct tcphdr);
-        nat_tcp_close(c);
-        return 1;
+    if (c->inbound && !c->syn_acked) {
+        if ((flags & (TH_SYN | TH_ACK)) != (TH_SYN | TH_ACK) || ack != c->remote_seq) return 0;
+        c->guest_seq = seq; c->guest_ack = seq + 1u;
+        nat_tcp_apply_ack(c, ack); c->guest_mss = nat_tcp_mss(p, header); c->guest_window = nat_get16(p + 14);
+        return nat_tcp_ack(ns, c, out, size);
     }
-
-    /* Forward data to remote */
-    int data_off = tcp->th_off * 4;
-    int data_len = tcp_len - data_off;
-    if (data_len > 0) {
-        const uint8_t *payload = ((const uint8_t *) tcp) + data_off;
-        int sent;
-        if (nat_tcp_finish_connect(c, NAT_CONNECT_TIMEOUT_MS) < 0) {
-            nat_tcp_close(c);
-            return 0;
-        }
-        sent = nat_tcp_send_all(c, payload, data_len);
-        if (sent <= 0) {
-            nat_tcp_close(c);
-            return 0;
-        }
-        if (ether_trace_enabled()) {
-            fprintf(stderr, "[NAT tcp] forward guest_port=%u len=%d sent=%d\n",
-                    guest_port, data_len, sent);
-        }
-        c->guest_ack = ntohl(tcp->th_seq) + (uint32_t)sent;
-        if (nat_tcp_wait_readable(c->fd, NAT_IMMEDIATE_RX_WAIT_MS) == 0) {
-            c->rx_len = (int) recv(c->fd, c->rx_buf, NAT_TCP_MSS, 0);
-            if (c->rx_len > 0) {
-                uint8_t segment[NAT_MTU];
-                struct tcphdr *push = (struct tcphdr *)segment;
-                int seg_len;
-                memset(segment, 0, sizeof(struct tcphdr));
-                push->th_sport = htons(c->remote_port);
-                push->th_dport = htons(guest_port);
-                push->th_seq = htonl(c->remote_seq);
-                push->th_ack = htonl(c->guest_ack);
-                push->th_flags = TH_ACK | TH_PUSH;
-                push->th_off = 5;
-                push->th_win = htons(65535);
-                seg_len = (int)sizeof(struct tcphdr) + c->rx_len;
-                memcpy(segment + sizeof(struct tcphdr), c->rx_buf, (size_t)c->rx_len);
-                nat_build_ip_eth(out, eth->src, ns->gw_mac,
-                                 c->remote_ip, c->guest_ip,
-                                 IPPROTO_TCP, segment, seg_len);
-                *out_len = sizeof(eth_hdr_t) + sizeof(struct ip) + seg_len;
-                if (ether_trace_enabled()) {
-                    fprintf(stderr, "[NAT tcp] immediate data guest_port=%u len=%d frame=%d\n",
-                            guest_port, c->rx_len, *out_len);
-                }
-                c->remote_seq += (uint32_t)c->rx_len;
-                c->rx_len = 0;
-                return 1;
-            }
-            if (c->rx_len == 0) {
-                c->state = NAT_TCP_CLOSING;
-            }
-        }
-        return 0;
+    if (!(flags & TH_ACK) || (int32_t)(ack - c->remote_seq) > 0) return 0;
+    uint16_t old_window = c->guest_window;
+    nat_tcp_apply_ack(c, ack); c->guest_window = nat_get16(p + 14);
+    if (!old_window && c->guest_window && c->rx_len) {
+        c->retries = 0;
+        c->flight_at = c->activity_at - NAT_TCP_RETRY_MS;
     }
-
-    /* Poll remote for response data */
-    if (c->rx_len == 0) {
-        if (nat_tcp_finish_connect(c, 0) == 0) {
-            c->rx_len = (int) recv(c->fd, c->rx_buf, NAT_TCP_MSS, 0);
-            if (c->rx_len == 0) {
-                c->state = NAT_TCP_CLOSING;
-            }
+    if (!c->syn_acked) return 0;
+    unsigned payload = total - ihl - header;
+    if (payload) {
+        if ((int32_t)(seq - c->guest_ack) > 0) return nat_tcp_ack(ns, c, out, size);
+        unsigned skip = c->guest_ack - seq;
+        if (skip < payload) {
+            int n = nat_tcp_send_some(c, p + header + skip, (int)(payload - skip));
+            if (n < 0) { nat_tcp_segment(ns, c, c->remote_seq, TH_RST | TH_ACK, NULL, 0, out, size); nat_tcp_close(c); return 1; }
+            c->guest_ack += (uint32_t)n; c->host_blocked = (unsigned)n < payload - skip;
         }
     }
-    if (c->rx_len > 0) {
-        uint8_t segment[NAT_MTU];
-        struct tcphdr *push = (struct tcphdr *)segment;
-        int seg_len;
-        memset(segment, 0, sizeof(struct tcphdr));
-        push->th_sport = htons(c->remote_port);
-        push->th_dport = htons(guest_port);
-        push->th_seq = htonl(c->remote_seq);
-        push->th_ack = htonl(c->guest_ack);
-        push->th_flags = TH_ACK | TH_PUSH;
-        push->th_off = 5;
-        push->th_win = htons(65535);
-        seg_len = (int)sizeof(struct tcphdr) + c->rx_len;
-        memcpy(segment + sizeof(struct tcphdr), c->rx_buf, (size_t)c->rx_len);
-        nat_build_ip_eth(out, eth->src, ns->gw_mac,
-                         c->remote_ip, c->guest_ip,
-                         IPPROTO_TCP, segment, seg_len);
-        *out_len = sizeof(eth_hdr_t) + sizeof(struct ip) + seg_len;
-        c->remote_seq += (uint32_t) c->rx_len;
-        c->rx_len = 0;
-        return 1;
+    if ((flags & TH_FIN) && seq + payload == c->guest_ack && !c->guest_fin) {
+        c->guest_ack++; c->guest_fin = 1; (void)shutdown(c->fd, SHUT_WR);
     }
-    if (c->rx_len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        nat_tcp_close(c);
-        return 0;
+    if (payload || (flags & TH_FIN)) return nat_tcp_ack(ns, c, out, size);
+    return nat_tcp_drive(ns, c, out, size);
+}
+static void nat_tcp_poll_all(nat_state_t *ns, uint8_t *out, int *size) {
+    (void)out; (void)size;
+    for (unsigned i = 0; i < NAT_TCP_MAX && ns->rx_count < NAT_RX_QUEUE_LEN; i++) {
+        tcp_conn_t *c = &ns->tcp[i]; if (!c->state) continue;
+        uint8_t frame[NAT_MTU]; int length = 0;
+        if (nat_tcp_drive(ns, c, frame, &length)) (void)nat_rx_enqueue(ns, frame, length);
     }
-    c->rx_len = 0;
+}
+static void nat_udp_close(udp_map_t *u) {
+    if (u->fd >= 0 && u->owned) close(u->fd);
+    memset(u, 0, sizeof(*u)); u->fd = -1;
+}
+static udp_map_t *nat_udp_find(nat_state_t *ns, uint32_t guest, uint16_t port, uint32_t remote, uint16_t rport) {
+    for (unsigned i = 0; i < NAT_UDP_MAX; i++) {
+        udp_map_t *u = &ns->udp[i];
+        if (u->fd >= 0 && u->guest_ip == guest && u->guest_port == port && u->remote_ip == remote && u->remote_port == rport) return u;
+    }
+    return NULL;
+}
+static udp_map_t *nat_udp_alloc(nat_state_t *ns) {
+    for (unsigned i = 0; i < NAT_UDP_MAX; i++) {
+        udp_map_t *u = &ns->udp[i];
+        if (u->fd >= 0 && nat_now_ms() - u->activity_at >= 60000u) nat_udp_close(u);
+        if (u->fd < 0) return u;
+    }
+    return NULL;
+}
+static int nat_udp_frame(nat_state_t *ns, udp_map_t *u, const uint8_t *data, int length, uint8_t *out, int *size) {
+    uint8_t p[NAT_MTU] = {0}; nat_put16(p, u->remote_port); nat_put16(p + 2, u->guest_port);
+    nat_put16(p + 4, (uint16_t)(length + 8)); if (length) memcpy(p + 8, data, (size_t)length);
+    nat_build_ip_eth(out, u->guest_mac, ns->gw_mac, u->remote_ip, u->guest_ip, IPPROTO_UDP, p, length + 8);
+    *size = 42 + length;
+    if (ether_trace_enabled()) fprintf(stderr, "[NAT udp] reply %u:%u -> %u:%u length=%d checksum=0x%04x\n", u->remote_ip, u->remote_port, u->guest_ip, u->guest_port, length, nat_get16(out + 40));
+    return 1;
+}
+static int nat_handle_udp(nat_state_t *ns, const uint8_t *frame, int len, const eth_hdr_t *eth,
+    const struct ip *ip_pointer, uint8_t *out, int *size) {
+    (void)frame; (void)len; (void)out; (void)size;
+    const uint8_t *ip = (const uint8_t *)ip_pointer;
+    unsigned ihl = (ip[0] & 15u) * 4u, total = nat_get16(ip + 2);
+    if (total < ihl + 8u) return 0;
+    const uint8_t *p = ip + ihl; unsigned length = nat_get16(p + 4);
+    if (length < 8u || length > total - ihl || length - 8u > NAT_UDP_PAYLOAD) return 0;
+    uint32_t guest = nat_get32(ip + 12), remote = nat_get32(ip + 16);
+    uint16_t port = nat_get16(p), rport = nat_get16(p + 2);
+    udp_map_t *u = nat_udp_find(ns, guest, port, remote, rport);
+    if (!u) {
+        u = nat_udp_alloc(ns); if (!u) return 0;
+        memset(u, 0, sizeof(*u)); u->fd = socket(AF_INET, SOCK_DGRAM, 0); u->owned = 1;
+        if (u->fd < 0 || nat_set_nonblock(u->fd) < 0) { nat_udp_close(u); return 0; }
+        int one = 1; (void)setsockopt(u->fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+        u->guest_ip = guest; u->guest_port = port; u->remote_ip = remote; u->remote_port = rport;
+        u->real_ip = remote == ns->gw_ip ? 0x7F000001u : remote; u->real_port = rport;
+        if (remote == ns->dns_ip && rport == 53u) { u->real_ip = ns->dns_real_ip; u->real_port = ns->dns_real_port; }
+        memcpy(u->guest_mac, eth->src, 6);
+    }
+    u->activity_at = nat_now_ms();
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(u->real_ip), .sin_port = htons(u->real_port)};
+    (void)sendto(u->fd, p + 8, length - 8u, 0, (struct sockaddr *)&address, sizeof(address));
+    return 0;
+}
+static void nat_udp_poll(nat_state_t *ns) {
+    for (unsigned i = 0; i < NAT_UDP_MAX && ns->rx_count < NAT_RX_QUEUE_LEN; i++) {
+        udp_map_t *u = &ns->udp[i]; if (u->fd < 0 || !u->owned) continue;
+        if (nat_now_ms() - u->activity_at >= 60000u) { nat_udp_close(u); continue; }
+        for (unsigned budget = 0; budget < 8u && ns->rx_count < NAT_RX_QUEUE_LEN; budget++) {
+            uint8_t data[NAT_MTU], frame[NAT_MTU]; struct sockaddr_in from; socklen_t length = sizeof(from);
+            ssize_t n = recvfrom(u->fd, data, sizeof(data), 0, (struct sockaddr *)&from, &length);
+            if (n < 0) { if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) nat_udp_close(u); break; }
+            if (n > NAT_UDP_PAYLOAD || from.sin_addr.s_addr != htonl(u->real_ip) || from.sin_port != htons(u->real_port)) continue;
+            int size = 0; nat_udp_frame(ns, u, data, (int)n, frame, &size); (void)nat_rx_enqueue(ns, frame, size);
+            u->activity_at = nat_now_ms();
+        }
+    }
+}
+
+static int nat_handle_frame(nat_state_t *ns, const uint8_t *frame, int len, uint8_t *out, int *size) {
+    if (!frame || len < 14 || len > NAT_MTU) return 0;
+    if (nat_get16(frame + 12) == 0x0806) return nat_handle_arp(ns, frame, len, out, size);
+    if (nat_get16(frame + 12) != 0x0800 || len < 34) return 0;
+    const uint8_t *ip = frame + 14; unsigned header = (ip[0] & 15u) * 4u, total = nat_get16(ip + 2);
+    if ((ip[0] >> 4) != 4 || header < 20 || header > (unsigned)len - 14 || total < header || total > (unsigned)len - 14 ||
+        (nat_get16(ip + 6) & 0x3fffu) || !ip[8] || ip_cksum(ip) || nat_get32(ip + 12) != ns->guest_ip) return 0;
+    unsigned length = total - header; const uint8_t *p = ip + header;
+    if (ip[9] == IPPROTO_TCP && (length < 20 || transport_cksum(nat_get32(ip + 12), nat_get32(ip + 16), IPPROTO_TCP, p, (int)length))) return 0;
+    if (ip[9] == IPPROTO_UDP) {
+        if (length < 8 || nat_get16(p + 4) < 8 || nat_get16(p + 4) > length) return 0;
+        if (nat_get16(p + 6) && transport_cksum(nat_get32(ip + 12), nat_get32(ip + 16), IPPROTO_UDP, p, nat_get16(p + 4))) return 0;
+    }
+    if (ip[9] == IPPROTO_ICMP) return nat_handle_icmp(ns, (const eth_hdr_t *)frame, ip, (int)total, out, size);
+    if (ip[9] == IPPROTO_TCP) return nat_handle_tcp(ns, frame, len, (const eth_hdr_t *)frame, (const struct ip *)ip, out, size);
+    if (ip[9] == IPPROTO_UDP) return nat_handle_udp(ns, frame, len, (const eth_hdr_t *)frame, (const struct ip *)ip, out, size);
     return 0;
 }
 
-/* ---- UDP NAT ---- */
-static int nat_handle_udp(nat_state_t *ns, const uint8_t *frame, int len,
-                          const eth_hdr_t *eth, const struct ip *ip,
-                          uint8_t *out, int *out_len) {
-    (void)frame;
-    (void)len;
-    int ip_hdr_len = ip->ip_hl * 4;
-    int udp_len = ntohs(ip->ip_len) - ip_hdr_len;
-    if (udp_len < 8) return 0;
-    struct udphdr *udp = (struct udphdr *) ((const uint8_t *) ip + ip_hdr_len);
-    uint16_t guest_port = ntohs(udp->uh_sport);
-    uint16_t remote_port = ntohs(udp->uh_dport);
-    uint32_t remote_ip = ntohl(ip->ip_dst.s_addr);
-
-    /* Special: redirect DNS to 8.8.8.8:53 */
-    uint32_t real_dns = remote_ip;
-    uint16_t real_dport = remote_port;
-    if (remote_ip == ns->dns_ip && remote_port == 53) {
-        real_dns = nat_make_ip(8, 8, 8, 8);
-        real_dport = 53;
-    }
-
-    /* Find or create UDP mapping */
-    udp_map_t *u = NULL;
-    for (int i = 0; i < NAT_UDP_MAX; i++) {
-        if (ns->udp[i].fd >= 0 && ns->udp[i].guest_port == guest_port) {
-            u = &ns->udp[i];
-            break;
-        }
-    }
-    if (!u) {
-        for (int i = 0; i < NAT_UDP_MAX; i++) {
-            if (ns->udp[i].fd < 0) {
-                u = &ns->udp[i];
-                u->fd = socket(AF_INET, SOCK_DGRAM, 0);
-                if (u->fd < 0) return 0;
-                nat_set_nonblock(u->fd);
-                u->guest_port = guest_port;
+static void nat_detect_host_dns(nat_state_t *ns) {
+    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char keyword[32], addr[64];
+        if (sscanf(line, " %31s %63s", keyword, addr) == 2 &&
+            strcmp(keyword, "nameserver") == 0) {
+            struct in_addr ip;
+            if (inet_pton(AF_INET, addr, &ip) == 1 && ip.s_addr != 0u) {
+                ns->dns_real_ip = ntohl(ip.s_addr);
+                ns->dns_real_port = 53;
                 break;
             }
         }
     }
-    if (!u) return 0;
-    u->guest_ip = ntohl(ip->ip_src.s_addr);
-    u->remote_ip = remote_ip;
-    u->remote_port = remote_port;
-    memcpy(u->guest_mac, eth->src, sizeof(u->guest_mac));
-
-    /* Forward to real destination */
-    struct sockaddr_in dst = {
-        .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(real_dns),
-        .sin_port = htons(real_dport)
-    };
-    int payload_len = udp_len - 8;
-    const uint8_t *payload = ((const uint8_t *) udp) + 8;
-    sendto(u->fd, payload, payload_len, 0, (struct sockaddr *) &dst, sizeof(dst));
-
-    /* Poll for response */
-    if (u->rx_len == 0) {
-        u->rx_from_len = sizeof(u->rx_from);
-        u->rx_len = (int) recvfrom(u->fd, u->rx_buf, NAT_MTU - 40, 0,
-                                   (struct sockaddr *) &u->rx_from, &u->rx_from_len);
-    }
-    if (u->rx_len > 0) {
-        uint8_t segment[NAT_MTU];
-        struct udphdr *resp = (struct udphdr *)segment;
-        int seg_len = (int)sizeof(struct udphdr) + u->rx_len;
-        memset(resp, 0, sizeof(*resp));
-        resp->uh_sport = htons(remote_port);
-        resp->uh_dport = htons(guest_port);
-        resp->uh_ulen = htons((uint16_t)seg_len);
-        memcpy(segment + sizeof(struct udphdr), u->rx_buf, (size_t)u->rx_len);
-        nat_build_ip_eth(out, eth->src, ns->gw_mac,
-                         remote_ip, ntohl(ip->ip_src.s_addr),
-                         IPPROTO_UDP, segment, seg_len);
-        *out_len = sizeof(eth_hdr_t) + sizeof(struct ip) + seg_len;
-        u->rx_len = 0;
-        return 1;
-    }
-    if (u->rx_len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        close(u->fd);
-        u->fd = -1;
-    }
-    u->rx_len = 0;
-    return 0;
+    fclose(f);
 }
 
-/* ---- NAT: forward all TCP connections to check for data ---- */
-static void nat_tcp_poll_all(nat_state_t *ns, uint8_t *out, int *out_len) {
-    (void)out;
-    (void)out_len;
-    for (int i = 0; i < NAT_TCP_MAX; i++) {
-        tcp_conn_t *c = &ns->tcp[i];
-        if (c->state != NAT_TCP_CONNECTED) continue;
-        if (c->remote_ack < c->remote_seq) continue;
-        if (c->rx_len == 0) {
-            c->rx_len = (int) recv(c->fd, c->rx_buf, NAT_TCP_MSS, 0);
-            if (c->rx_len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ether_trace_enabled()) {
-                static int eagain_log_budget = 8;
-                if (eagain_log_budget > 0) {
-                    fprintf(stderr, "[NAT tcp] remote eagain guest_port=%u\n", c->guest_port);
-                    eagain_log_budget--;
-                }
+/* Forwarding binds only to loopback. Format: tcp:host_port:guest_port,udp:... */
+static int nat_configure(nat_state_t *ns) {
+    const char *dns = getenv("LAMP_NET_DNS");
+    if (dns && *dns) {
+        char address[64]; if (strlen(dns) >= sizeof(address)) return -1;
+        strcpy(address, dns); char *colon = strchr(address, ':');
+        if (colon) { char *end; unsigned long port = strtoul(colon + 1, &end, 10); if (!port || port > 65535 || *end) return -1; *colon = 0; ns->dns_real_port = (uint16_t)port; }
+        struct in_addr ip; if (inet_pton(AF_INET, address, &ip) != 1) return -1;
+        ns->dns_real_ip = ntohl(ip.s_addr);
+    } else {
+        nat_detect_host_dns(ns);
+    }
+    const char *forward = getenv("LAMP_NET_FORWARD");
+    if (!forward || !*forward) return 0;
+    char *copy = strdup(forward); if (!copy) return -1;
+    char *save = NULL; int result = 0;
+    for (char *item = strtok_r(copy, ",", &save); item; item = strtok_r(NULL, ",", &save)) {
+        unsigned host, guest; char protocol[4], extra;
+        if (ns->forward_count >= NAT_FORWARD_MAX || sscanf(item, "%3[^:]:%u:%u%c", protocol, &host, &guest, &extra) != 3 ||
+            !guest || guest > 65535 || host > 65535 || (strcmp(protocol, "tcp") && strcmp(protocol, "udp"))) { result = -1; break; }
+        int type = !strcmp(protocol, "tcp") ? SOCK_STREAM : SOCK_DGRAM;
+        int fd = socket(AF_INET, type, 0), one = 1;
+        if (fd < 0) { result = -1; break; }
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001u), .sin_port = htons((uint16_t)host)};
+        if (nat_socket_setup(fd) < 0 || bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 || (type == SOCK_STREAM && listen(fd, 8) < 0)) { close(fd); result = -1; break; }
+        socklen_t size = sizeof(address); (void)getsockname(fd, (struct sockaddr *)&address, &size);
+        nat_forward_t *rule = &ns->forwards[ns->forward_count++];
+        rule->fd = fd; rule->protocol = type; rule->host_port = ntohs(address.sin_port); rule->guest_port = (uint16_t)guest;
+    }
+    free(copy); return result;
+}
+static void nat_forward_poll(nat_state_t *ns) {
+    for (unsigned i = 0; i < ns->forward_count && ns->rx_count < NAT_RX_QUEUE_LEN; i++) {
+        nat_forward_t *rule = &ns->forwards[i]; struct sockaddr_in peer; socklen_t size = sizeof(peer);
+        if (rule->protocol == SOCK_STREAM) {
+            tcp_conn_t *c = nat_tcp_alloc(ns); if (!c) continue;
+            int fd = accept(rule->fd, (struct sockaddr *)&peer, &size); if (fd < 0) continue;
+            if (nat_socket_setup(fd) < 0) { close(fd); continue; }
+            memset(c, 0, sizeof(*c)); c->fd = fd; c->state = NAT_TCP_CONNECTED; c->inbound = 1;
+            c->guest_ip = ns->guest_ip; c->guest_port = rule->guest_port; c->remote_ip = ns->gw_ip; c->remote_port = ntohs(peer.sin_port);
+            c->guest_mss = NAT_TCP_MSS; c->guest_window = 65535; c->activity_at = nat_now_ms(); memcpy(c->guest_mac, ns->mac, 6);
+            c->remote_isn = c->remote_seq = c->remote_ack = (ns->sequence += 0x10001u);
+        } else {
+            uint8_t data[NAT_MTU], frame[NAT_MTU];
+            ssize_t n = recvfrom(rule->fd, data, sizeof(data), 0, (struct sockaddr *)&peer, &size);
+            if (n < 0 || n > NAT_UDP_PAYLOAD) continue;
+            uint16_t port = ntohs(peer.sin_port);
+            udp_map_t *u = nat_udp_find(ns, ns->guest_ip, rule->guest_port, ns->gw_ip, port);
+            if (!u) u = nat_udp_alloc(ns); if (!u) continue;
+            if (u->fd < 0) {
+                memset(u, 0, sizeof(*u)); u->fd = rule->fd; u->owned = 0;
+                u->guest_ip = ns->guest_ip; u->guest_port = rule->guest_port; u->remote_ip = ns->gw_ip; u->remote_port = port;
+                u->real_ip = ntohl(peer.sin_addr.s_addr); u->real_port = port; memcpy(u->guest_mac, ns->mac, 6);
             }
-            if (c->rx_len == 0) {
-                if (ether_trace_enabled()) fprintf(stderr, "[NAT tcp] remote eof guest_port=%u\n", c->guest_port);
-                c->state = NAT_TCP_CLOSING;
-            } else if (c->rx_len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                c->rx_len = 0;
-                continue;
-            } else if (c->rx_len > 0 && ether_trace_enabled()) {
-                fprintf(stderr, "[NAT tcp] remote data guest_port=%u len=%d\n", c->guest_port, c->rx_len);
-            }
+            u->activity_at = nat_now_ms(); int length = 0; nat_udp_frame(ns, u, data, (int)n, frame, &length); (void)nat_rx_enqueue(ns, frame, length);
         }
     }
 }
-
-/* ---- Main packet handler ---- */
-static int nat_handle_frame(nat_state_t *ns, const uint8_t *frame, int len,
-                            uint8_t *out, int *out_len) {
-    if (len < (int) sizeof(eth_hdr_t)) return 0;
-    const eth_hdr_t *eth = (const eth_hdr_t *) frame;
-    uint16_t etype = ntohs(eth->ethertype);
-
-    if (etype == 0x0806) return nat_handle_arp(ns, frame, len, out, out_len);
-    if (etype != 0x0800 || len < (int) (sizeof(eth_hdr_t) + sizeof(struct ip))) return 0;
-
-    const struct ip *ip = (const struct ip *) (frame + sizeof(eth_hdr_t));
-    if (ip->ip_v != 4) return 0;
-
-    /* Route all outgoing IP traffic (not to guest itself) */
-    uint32_t dst = ntohl(ip->ip_dst.s_addr);
-    if (dst == ns->guest_ip) return 0; /* loopback, ignore */
-
-    if (ip->ip_p == IPPROTO_ICMP)
-        return nat_handle_icmp(ns, eth, (const uint8_t *) ip,
-                               ntohs(ip->ip_len), out, out_len);
-    if (ip->ip_p == IPPROTO_UDP)
-        return nat_handle_udp(ns, frame, len, eth, ip, out, out_len);
-    if (ip->ip_p == IPPROTO_TCP)
-        return nat_handle_tcp(ns, frame, len, eth, ip, out, out_len);
-
-    return 0;
-}
-
-/* ---- Backend API ---- */
-
 static int nat_init(void *state, const uint8_t mac[6]) {
-    nat_state_t *ns = (nat_state_t *) state;
-    memcpy(ns->mac, mac, 6);
-    memcpy(ns->gw_mac, mac, 6);
-    ns->gw_ip = nat_make_ip(10, 0, 2, 2);
-    ns->guest_ip = nat_make_ip(10, 0, 2, 15);
-    ns->dns_ip = nat_make_ip(10, 0, 2, 3);
-    ns->netmask = nat_make_ip(255, 255, 255, 0);
-    ns->rx_head = 0u;
-    ns->rx_tail = 0u;
-    ns->rx_count = 0u;
-    for (int i = 0; i < NAT_TCP_MAX; i++) {
-        ns->tcp[i].fd = -1;
-        ns->tcp[i].state = NAT_TCP_CLOSED;
-    }
-    for (int i = 0; i < NAT_UDP_MAX; i++) ns->udp[i].fd = -1;
-    return 0;
-}
-
-static int nat_send(void *state, const uint8_t *frame, uint32_t len) {
-    nat_state_t *ns = (nat_state_t *) state;
-    uint8_t reply[NAT_MTU];
-    int rlen = 0;
-    if (nat_handle_frame(ns, frame, (int) len, reply, &rlen)) {
-        return nat_rx_enqueue(ns, reply, rlen);
+    nat_state_t *ns = state;
+    memcpy(ns->mac, mac, 6); memcpy(ns->gw_mac, mac, 6);
+    ns->gw_ip = nat_make_ip(10, 0, 2, 2); ns->guest_ip = nat_make_ip(10, 0, 2, 15);
+    ns->dns_ip = nat_make_ip(10, 0, 2, 3); ns->netmask = 0xffffff00u;
+    ns->dns_real_ip = nat_make_ip(8, 8, 8, 8); ns->dns_real_port = 53;
+    ns->sequence = (uint32_t)nat_now_ms();
+    for (unsigned i = 0; i < NAT_TCP_MAX; i++) ns->tcp[i].fd = -1;
+    for (unsigned i = 0; i < NAT_UDP_MAX; i++) ns->udp[i].fd = -1;
+    for (unsigned i = 0; i < NAT_FORWARD_MAX; i++) ns->forwards[i].fd = -1;
+    if (nat_configure(ns) < 0) {
+        fprintf(stderr, "[NAT] invalid or unavailable LAMP_NET_DNS/LAMP_NET_FORWARD configuration\n");
+        for (unsigned i = 0; i < ns->forward_count; i++) { close(ns->forwards[i].fd); ns->forwards[i].fd = -1; }
+        ns->forward_count = 0; return -1;
     }
     return 0;
 }
-
-static int nat_recv(void *state, uint8_t *frame, uint32_t max) {
-    return nat_rx_dequeue((nat_state_t *)state, frame, max);
+static int nat_send(void *state, const uint8_t *frame, uint32_t length) {
+    uint8_t reply[NAT_MTU]; int size = 0; nat_state_t *ns = state;
+    if (length <= NAT_MTU && nat_handle_frame(ns, frame, (int)length, reply, &size)) return nat_rx_enqueue(ns, reply, size);
+    return 0;
 }
-
+static int nat_recv(void *state, uint8_t *frame, uint32_t max) { return nat_rx_dequeue(state, frame, max); }
 static void nat_poll(void *state) {
-    nat_state_t *ns = (nat_state_t *) state;
-    uint8_t dummy[NAT_MTU];
-    int dlen = 0;
-    /* Poll remote sockets first, then queue ready frames for the guest. */
-    nat_tcp_poll_all(ns, dummy, &dlen);
-    for (int i = 0; i < NAT_TCP_MAX && ns->rx_count < NAT_RX_QUEUE_LEN; i++) {
-        tcp_conn_t *c = &ns->tcp[i];
-        if ((c->state == NAT_TCP_CONNECTED && c->rx_len > 0) || c->state == NAT_TCP_CLOSING) {
-            uint8_t segment[NAT_MTU];
-            uint8_t frame[NAT_MTU];
-            struct tcphdr *push = (struct tcphdr *)segment;
-            int copy = (c->state == NAT_TCP_CLOSING) ? 0 : c->rx_len;
-            int seg_len;
-            int frame_len;
-            if ((int)sizeof(struct tcphdr) + copy > NAT_MTU) {
-                copy = NAT_MTU - (int)sizeof(struct tcphdr);
-            }
-            memset(push, 0, sizeof(*push));
-            push->th_sport = htons(c->remote_port);
-            push->th_dport = htons(c->guest_port);
-            push->th_seq = htonl(c->remote_seq);
-            push->th_ack = htonl(c->guest_ack);
-            push->th_flags = TH_ACK | (copy > 0 ? TH_PUSH : TH_FIN);
-            push->th_off = 5;
-            push->th_win = htons(65535);
-            if (copy > 0) {
-                memcpy(segment + sizeof(struct tcphdr), c->rx_buf, (size_t)copy);
-            }
-            seg_len = (int)sizeof(struct tcphdr) + copy;
-            nat_build_ip_eth(frame, c->guest_mac, ns->gw_mac,
-                             c->remote_ip, c->guest_ip,
-                             IPPROTO_TCP, segment, seg_len);
-            frame_len = (int)sizeof(eth_hdr_t) + (int)sizeof(struct ip) + seg_len;
-            if (nat_rx_enqueue(ns, frame, frame_len) != 0) break;
-            if (ether_trace_enabled()) {
-                fprintf(stderr, "[NAT tcp] queue guest_port=%u payload=%d flags=0x%02x frame=%d depth=%u\n",
-                        c->guest_port, copy, push->th_flags, frame_len, ns->rx_count);
-            }
-            c->remote_seq += (uint32_t)copy;
-            if (c->state == NAT_TCP_CLOSING) {
-                c->remote_seq++;
-                nat_tcp_close(c);
-            }
-            c->rx_len = 0;
-        }
-    }
-    for (int i = 0; i < NAT_UDP_MAX && ns->rx_count < NAT_RX_QUEUE_LEN; i++) {
-        udp_map_t *u = &ns->udp[i];
-        if (u->fd < 0 || u->guest_port == 0u) continue;
-        u->rx_from_len = sizeof(u->rx_from);
-        u->rx_len = (int)recvfrom(u->fd, u->rx_buf, NAT_MTU - 64, 0,
-                                  (struct sockaddr *)&u->rx_from, &u->rx_from_len);
-        if (u->rx_len <= 0) {
-            if (u->rx_len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                close(u->fd);
-                u->fd = -1;
-            }
-            u->rx_len = 0;
-            continue;
-        }
-
-        uint8_t segment[NAT_MTU];
-        uint8_t frame[NAT_MTU];
-        struct udphdr *resp = (struct udphdr *)segment;
-        int seg_len = (int)sizeof(struct udphdr) + u->rx_len;
-        int frame_len = (int)sizeof(eth_hdr_t) + (int)sizeof(struct ip) + seg_len;
-        memset(resp, 0, sizeof(*resp));
-        resp->uh_sport = htons(u->remote_port);
-        resp->uh_dport = htons(u->guest_port);
-        resp->uh_ulen = htons((uint16_t)seg_len);
-        memcpy(segment + sizeof(struct udphdr), u->rx_buf, (size_t)u->rx_len);
-        nat_build_ip_eth(frame, u->guest_mac, ns->gw_mac,
-                         u->remote_ip, u->guest_ip,
-                         IPPROTO_UDP, segment, seg_len);
-        (void)nat_rx_enqueue(ns, frame, frame_len);
-        u->rx_len = 0;
-    }
+    nat_state_t *ns = state; nat_forward_poll(ns); nat_tcp_poll_all(ns, NULL, NULL); nat_udp_poll(ns);
 }
-
 static void nat_close(void *state) {
-    nat_state_t *ns = (nat_state_t *) state;
-    for (int i = 0; i < NAT_TCP_MAX; i++) nat_tcp_close(&ns->tcp[i]);
-    for (int i = 0; i < NAT_UDP_MAX; i++) {
-        if (ns->udp[i].fd >= 0) close(ns->udp[i].fd);
-    }
+    nat_state_t *ns = state;
+    for (unsigned i = 0; i < NAT_TCP_MAX; i++) nat_tcp_close(&ns->tcp[i]);
+    for (unsigned i = 0; i < NAT_UDP_MAX; i++) nat_udp_close(&ns->udp[i]);
+    for (unsigned i = 0; i < ns->forward_count; i++) if (ns->forwards[i].fd >= 0) close(ns->forwards[i].fd);
     free(ns);
 }
-
 int ether_backend_nat_create(ether_backend_t *out) {
-    nat_state_t *ns = calloc(1, sizeof(*ns));
-    if (!ns) return -1;
-    out->init = nat_init;
-    out->send = nat_send;
-    out->recv = nat_recv;
-    out->poll = nat_poll;
-    out->close = nat_close;
-    out->state = ns;
-    return 0;
+    nat_state_t *ns = calloc(1, sizeof(*ns)); if (!ns) return -1;
+    for (unsigned i = 0; i < NAT_TCP_MAX; i++) ns->tcp[i].fd = -1;
+    for (unsigned i = 0; i < NAT_UDP_MAX; i++) ns->udp[i].fd = -1;
+    out->init = nat_init; out->send = nat_send; out->recv = nat_recv; out->poll = nat_poll; out->close = nat_close; out->state = ns; return 0;
 }

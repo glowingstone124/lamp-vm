@@ -63,7 +63,7 @@ fully reflected in documentation tables):
 
 | Range | Purpose |
 |---|---|
-| `0x00000000`-`~0x00430000` | BIOS/kernel image, low stacks, ELF load buffer (`KERNEL_ELF_BUF=0x00300000`) |
+| `0x00000000`-`0x00680000` | BIOS/kernel image, low stacks, ELF load buffer (`KERNEL_ELF_BUF=0x00300000`) |
 | `~0x00750000`-`0x00800000` | Native C stack active growth region (rooted at `0x00800000`, grows down) |
 | `0x00680000`-`0x00700000` | Kernel vfork user-stack snapshot scratch (`SCHED_VFORK_STACK_SNAPSHOT_BASE`) |
 | `0x01000000`-`0x01F80000` | Kernel vfork non-stack user-region snapshot scratch (`SCHED_VFORK_SNAPSHOT_BASE`) |
@@ -172,8 +172,12 @@ The dumb-display controller is registered at `00:02.0` with vendor/device
 `1DB7:2000` and class `0x030000`. BAR0 is a 4 KiB control aperture and BAR1 is
 a 4 MiB prefetchable VRAM aperture. It implements XRGB8888 damage flushes,
 shadow page flips, sequence completion, MSI, a fixed hardware cursor plane, and
-firmware-framebuffer restore. See `docs/graphics.md` for its register/scanout
-semantics.
+firmware-framebuffer restore. Its basic synchronous 2D engine provides solid
+fills, overlap-safe rectangle copies, and one-pixel lines on either scanout
+surface. A 256-entry O(1) opcode table backs those operations and reserves
+separate portable-3D and platform-private ranges; host backends can register
+handlers and their capability bits without modifying the core dispatcher. See
+`docs/graphics.md` for its register/scanout semantics.
 
 The PCM controller is registered at `00:03.0` with vendor/device `1DB7:3000`
 and class `0x040100`. It exposes one 4 KiB control BAR, a reusable IOMMU-backed

@@ -51,6 +51,12 @@ static inline uint32_t iommu_selected_dev(const VM *vm) {
     return sel;
 }
 
+static inline void iommu_cache_invalidate(VM *vm) {
+    for (uint32_t i = 0u; i < IOMMU_CACHE_ENTRIES; i++) {
+        vm->iommu.cache[i].valid = 0u;
+    }
+}
+
 static int iommu_page_translate_locked(VM *vm,
                                        uint32_t dev_id,
                                        uint64_t iova,
@@ -198,6 +204,7 @@ static void iommu_write32(VM *vm, uint32_t addr, uint32_t value) {
     switch (offset) {
         case IOMMU_REG_CTRL:
             vm->iommu.ctrl = value & IOMMU_CTRL_ENABLE;
+            iommu_cache_invalidate(vm);
             return;
         case IOMMU_REG_DEVSEL:
             vm->iommu.selected_dev = value;
@@ -205,31 +212,37 @@ static void iommu_write32(VM *vm, uint32_t addr, uint32_t value) {
         case IOMMU_REG_DEV_CTRL:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].ctrl = value & (IOMMU_DEV_CTRL_ENABLE | IOMMU_DEV_CTRL_PAGED);
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_IOVA_BASE_LO:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].iova_base = set_lo32_u64(vm->iommu.devices[dev].iova_base, value);
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_IOVA_BASE_HI:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].iova_base = set_hi32_u64(vm->iommu.devices[dev].iova_base, value);
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_IOVA_SIZE:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].iova_size = value;
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_PA_BASE_LO:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].pa_base = set_lo32_u64(vm->iommu.devices[dev].pa_base, value);
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_PA_BASE_HI:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].pa_base = set_hi32_u64(vm->iommu.devices[dev].pa_base, value);
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_FAULT_STATUS:
@@ -243,11 +256,13 @@ static void iommu_write32(VM *vm, uint32_t addr, uint32_t value) {
         case IOMMU_REG_ROOT_LO:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].root = set_lo32_u64(vm->iommu.devices[dev].root, value);
+                iommu_cache_invalidate(vm);
             }
             return;
         case IOMMU_REG_ROOT_HI:
             if (dev < IOMMU_MAX_DEVICES) {
                 vm->iommu.devices[dev].root = set_hi32_u64(vm->iommu.devices[dev].root, value);
+                iommu_cache_invalidate(vm);
             }
             return;
         default:
@@ -267,6 +282,20 @@ int vm_iommu_translate_dma_ex(VM *vm, uint32_t dev_id, uint64_t iova, uint64_t l
     }
 
     vm_shared_lock(vm);
+    /* Keep the lock across lookup, walk, and cache update.  The old path
+     * unlocked after the walk and immediately reacquired the same global
+     * mutex just to publish the result, doubling contention on every miss. */
+    for (uint32_t i = 0u; i < IOMMU_CACHE_ENTRIES; i++) {
+        const IOMMUCacheEntry *entry = &vm->iommu.cache[i];
+        if (entry->valid != 0u && entry->dev == dev_id &&
+            entry->access == access && iova >= entry->iova &&
+            iova - entry->iova <= entry->len &&
+            len <= entry->len - (iova - entry->iova)) {
+            *pa_out = entry->pa + (iova - entry->iova);
+            vm_shared_unlock(vm);
+            return 1;
+        }
+    }
     if ((vm->iommu.ctrl & IOMMU_CTRL_ENABLE) != 0u) {
         if (dev_id >= IOMMU_MAX_DEVICES) {
             ok = 0;
@@ -309,12 +338,37 @@ int vm_iommu_translate_dma_ex(VM *vm, uint32_t dev_id, uint64_t iova, uint64_t l
             iommu_set_fault_locked(vm, dev_id, iova, fault_len, reason);
         }
     }
-    vm_shared_unlock(vm);
-
     if (!ok) {
+        vm_shared_unlock(vm);
         return 0;
     }
+
     *pa_out = pa;
+    uint32_t cache_slot = vm->iommu.cache_next++ % IOMMU_CACHE_ENTRIES;
+    IOMMUCacheEntry *entry = &vm->iommu.cache[cache_slot];
+    entry->valid = 1u;
+    entry->dev = dev_id;
+    entry->access = access;
+    /* A linear device window can start or end inside this page. Only
+     * page-table permissions authorize caching the entire translation. */
+    if ((vm->iommu.ctrl & IOMMU_CTRL_ENABLE) && dev_id < IOMMU_MAX_DEVICES &&
+        (vm->iommu.devices[dev_id].ctrl & (IOMMU_DEV_CTRL_ENABLE | IOMMU_DEV_CTRL_PAGED)) ==
+            (IOMMU_DEV_CTRL_ENABLE | IOMMU_DEV_CTRL_PAGED) &&
+        len <= 0x1000u && (iova & 0xFFFu) <= 0x1000u - len &&
+        iova <= 0xFFFFFFFFull) {
+        /* DMA rings issue many small accesses from one page.  Retain the
+         * page translation rather than the exact request so adjacent
+         * descriptors avoid another two-level page-table walk. */
+        uint64_t page_off = iova & 0xFFFu;
+        entry->iova = iova - page_off;
+        entry->len = 0x1000u;
+        entry->pa = pa - page_off;
+    } else {
+        entry->iova = iova;
+        entry->len = len;
+        entry->pa = pa;
+    }
+    vm_shared_unlock(vm);
     return 1;
 }
 

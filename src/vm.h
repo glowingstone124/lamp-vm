@@ -31,6 +31,10 @@ typedef struct VM_Debug VM_Debug;
 #define VM_MMIO_PAGE_SHIFT 12u
 #define VM_MMIO_PAGE_COUNT (1u << (32u - VM_MMIO_PAGE_SHIFT))
 #define VM_MMIO_PAGE_MAP_BYTES (VM_MMIO_PAGE_COUNT / 8u)
+#define VM_MMIO_RADIX_BITS 10u
+#define VM_MMIO_RADIX_ENTRIES (1u << VM_MMIO_RADIX_BITS)
+#define VM_MMIO_RADIX_MASK (VM_MMIO_RADIX_ENTRIES - 1u)
+#define VM_MMIO_PAGE_COLLISION UINTPTR_MAX
 
 #define FB_WIDTH 640
 #define FB_HEIGHT 480
@@ -64,8 +68,7 @@ typedef struct VM_Debug VM_Debug;
 #define PROGRAM_BASE (TIME_BASE + 28)
 
 #define FB_BASE(addr_space_size) (addr_space_size)
-#define FB_LEGACY_BASE 0x00620000u
-#define SYSINFO_BASE (FB_LEGACY_BASE + FB_SIZE)
+#define SYSINFO_BASE 0x0074C000u
 #define SYSINFO_MAGIC 0x31494D56u /* "VMI1" */
 #define SYSINFO_LAYOUT_VERSION 3u
 #define SYSINFO_VENDOR_WORDS 4u
@@ -124,6 +127,7 @@ typedef struct VM_Debug VM_Debug;
 
 #define VM_DEFAULT_CPU_MHZ 100u
 #define VM_MAX_CPU_MHZ 10000u
+#define VM_MAX_CORES 32u
 
 #define INTC_BASE 0x0074D000u
 #define INTC_REG_PENDING 0x000u
@@ -174,11 +178,20 @@ typedef struct VM_Debug VM_Debug;
 #define IOMMU_FAULT_REASON_PERM 8u
 
 #define IOMMU_MAX_DEVICES 4u
+#define IOMMU_CACHE_ENTRIES 16u
 #define IOMMU_DEV_DISK 0u
 #define IOMMU_DEV_ETHER 1u
 #define IOMMU_DEV_AUDIO 2u
+#define IOMMU_DEV_GPU 3u
 
-#define MMU_MAX_CORES 32u
+typedef struct {
+    uint32_t valid;
+    uint32_t dev;
+    uint32_t access;
+    uint64_t iova;
+    uint64_t len;
+    uint64_t pa;
+} IOMMUCacheEntry;
 
 #define MMU_BASE 0x0074F000u
 #define MMU_REG_CAP 0x000u
@@ -218,11 +231,12 @@ typedef struct VM_Debug VM_Debug;
  *
  * Placement note: this window must avoid several fixed regions that are
  * *not* reflected in the low MMIO cluster (0x0074C000..0x00750100):
- *   - 0x00000000..~0x00430000: BIOS/kernel image, stacks, ELF load buffers.
+ *   - 0x00000000..0x00680000: BIOS/kernel image, stacks, ELF load buffers.
+ *   - 0x00680000..0x00700000: kernel vfork user-stack snapshot scratch.
  *   - ~0x00750000..0x00800000: headroom the native C stack (rooted at
  *     0x00800000, growing down -- see bios/bios.c "_start": `movi r30,
  *     8388608`) actively uses across BIOS and early kernel execution.
- *   - 0x01000000..0x01200000: kernel vfork snapshot scratch
+ *   - 0x01000000..0x01F80000: kernel vfork user-image snapshot scratch
  *     (kernel/src/sched_task.c SCHED_VFORK_SNAPSHOT_BASE).
  *   - 0x02000000..0x03000000: guest userspace process region
  *     (kernel/include/kernel/platform.h USER_REGION_BASE/SIZE).
@@ -254,20 +268,28 @@ typedef enum {
     VM_ENGINE_JIT = 3,
 } VmExecutionEngine;
 
+typedef struct lamp_async lamp_async_t;
+
 typedef struct {
+#if defined(_WIN32)
     FILE *fp;
+    pthread_t worker_thread;
+#else
+    int fd;
+#endif
 
     uint32_t lba;
     uint32_t mem_addr;
     uint32_t count;
 
-    pthread_t worker_thread;
     pthread_mutex_t mutex;
     pthread_cond_t cond_var;
 
     uint8_t status;
     int pending_cmd;
     int current_cmd;
+    int in_flight;
+    bool closing;
     bool thread_running;
     bool initialized;
 } Disk;
@@ -279,6 +301,8 @@ typedef struct {
     uint32_t fault_dev;
     uint64_t fault_iova;
     uint32_t fault_len;
+    uint32_t cache_next;
+    IOMMUCacheEntry cache[IOMMU_CACHE_ENTRIES];
     struct {
         uint32_t ctrl;
         uint32_t iova_size;
@@ -289,11 +313,11 @@ typedef struct {
 } IOMMU;
 
 typedef struct {
-    uint32_t ctrl[MMU_MAX_CORES];
-    uint64_t root[MMU_MAX_CORES];
-    uint32_t fault_status[MMU_MAX_CORES];
-    uint64_t fault_addr[MMU_MAX_CORES];
-    uint32_t fault_info[MMU_MAX_CORES];
+    uint32_t ctrl[VM_MAX_CORES];
+    uint64_t root[VM_MAX_CORES];
+    uint32_t fault_status[VM_MAX_CORES];
+    uint64_t fault_addr[VM_MAX_CORES];
+    uint32_t fault_info[VM_MAX_CORES];
 } MMU;
 typedef uint32_t (*mmio_read32_fn)(VM *vm, uint32_t addr);
 typedef void (*mmio_write32_fn)(VM *vm, uint32_t addr, uint32_t val);
@@ -303,6 +327,10 @@ typedef struct {
     mmio_read32_fn read32;
     mmio_write32_fn write32;
 } MMIO_Device;
+
+typedef struct {
+    atomic_uintptr_t devices[VM_MMIO_RADIX_ENTRIES];
+} VM_MmioPageTable;
 
 typedef struct {
     uint64_t epoch;
@@ -404,6 +432,9 @@ struct VM{
     size_t memory_size;
     atomic_uint_fast64_t *ram_page_generations;
     size_t ram_page_count;
+    atomic_uchar *ram_code_pages;
+    size_t ram_code_pages_bytes;
+    atomic_uint_fast64_t jit_code_write_epoch;
     atomic_bool ram_write_tracking_active;
 
     /*
@@ -477,6 +508,7 @@ struct VM{
     MMIO_Device *mmio_devices[MAX_MMIO_DEVICES];
     int mmio_count;
     atomic_uchar mmio_page_map[VM_MMIO_PAGE_MAP_BYTES];
+    atomic_uintptr_t mmio_page_tables[VM_MMIO_RADIX_ENTRIES];
     atomic_uint_fast32_t mmio_epoch;
     uint8_t mmio_page_map_ready;
     MMIO_Device *mmio_cache_dev;
@@ -505,6 +537,12 @@ struct VM{
 
     pthread_t vnc_server_thread;
 
+    /* Central async IO dispatcher: io_uring on Linux, kqueue on macOS/BSD,
+     * IOCP on Windows, poll-thread fallback everywhere else. Devices submit
+     * non-blocking file/socket operations here; completions are reported
+     * through callbacks on backend threads. */
+    lamp_async_t *aio;
+
     /* Ethernet NIC state (opaque, managed by io_devices/ether/ether.c) */
     void *ether;
 
@@ -531,6 +569,7 @@ static inline VCPU *vm_current_cpu(VM *vm) {
 }
 
 void vm_mmio_mark_range(VM *vm, uint32_t start, uint32_t end);
+void vm_mmio_publish_device(VM *vm, MMIO_Device *dev);
 
 static inline void vm_shared_lock(VM *vm) {
     if (vm)

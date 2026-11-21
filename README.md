@@ -27,6 +27,11 @@ A small 32-bit VM with SMP support, MMIO devices, interrupts, and a custom ISA.
 
 ## Toolchain
 
+On macOS the virtual GPU runs native Metal kernels. Guest applications can
+record Vulkan compute commands for FP32 matrices with the [guest matrix library](docs/graphics.md#guest-matrix-compute).
+The 2D backends, drawing worker pool, and guest threads are described in
+[2D and threading](docs/basic-2d-threading.md).
+
 Assembler/toolchain project:
 - https://github.com/glowingstone124/lampvm-toolchain
 - https://github.com/glowingstone124/llvm-project (Custom LLVM backend)
@@ -170,7 +175,7 @@ Arguments:
 - `run [program.bin]`: boot a guest program image (default: `boot.bin`)
 - `test`: run built-in SMP tests and exit
 - `help`: show usage and examples
-- `--cores <n>` / `--smp <n>`: CPU worker thread count in `[1, 64]` (default: `1`)
+- `--cores <n>` / `--smp <n>`: CPU worker thread count in `[1, 32]` (default: `1`)
 - `--cpu-mhz <n>`: per-vCPU execution cap in `[1, 10000]` MHz (default: `100`)
 - `--engine <name>`: select `classic`, `cached`, `threaded`, or experimental
   `jit` (ARM64 Tier 0; unsupported targets/instructions fall back to `cached`)
@@ -237,7 +242,11 @@ summaries are available in `/proc/stat`, `/proc/uptime`, `/proc/loadavg`, and
 ### Non-atomic memory path
 
 - Normal `LOAD/STORE/LOAD32/STORE32/...` go through the VM memory API.
-- Shared VM state is serialized by a global VM lock.
+- Normal RAM accesses are intentionally lock-free and non-atomic.
+- Guest code must use the atomic ISA operations below to synchronize RAM shared
+  between vCPUs. Conflicting unsynchronized accesses have no ordering guarantee.
+- The global VM lock remains for serialized MMIO and shared device state; it is
+  not taken for ordinary RAM accesses.
 
 ### Atomic ISA path
 
@@ -291,11 +300,13 @@ Header fields:
 | PROGRAM | `0x00201C` | `FB_BASE-1` | variable | text/data/bss |
 | FrameBuffer | `FB_BASE` | `FB_BASE+FB_SIZE-1` | variable | video buffer |
 
+`FB_BASE` is the end of guest RAM (`0x04000000` with 64 MiB). The former
+framebuffer alias at `0x00620000` is now ordinary RAM.
+
 Additional fixed MMIO regions:
 
 | Region | Start | End | Size | Purpose |
 |---|---|---|---|---|
-| Legacy FrameBuffer Alias | `0x00620000` | `0x0074BFFF` | 1228800 B | video buffer legacy mapping |
 | SYSINFO MMIO | `0x0074C000` | `0x0074C08F` | 144 B | firmware and runtime VM metadata |
 | INTC MMIO | `0x0074D000` | `0x0074D503` | 1284 B | interrupt controller |
 | IOMMU MMIO | `0x0074E000` | `0x0074E0FF` | 256 B | IOMMU capability/control |

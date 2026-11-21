@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { uint source[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Output { uint target[]; };
+layout(push_constant) uniform Params { uint op, width, height, color, sw, sh; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.width * p.height) return;
+    uint value = p.color;
+    if (p.op == 1) value = source[i];
+    if (p.op == 2) {
+        uint x = (i % p.width) * p.sw / p.width;
+        uint y = (i / p.width) * p.sh / p.height;
+        uint v = source[y * p.sw + x];
+        uint r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+        value = (((r << 3) | (r >> 2)) << 16) |
+                (((g << 2) | (g >> 4)) << 8) | (b << 3) | (b >> 2);
+    }
+    target[i] = value;
+}

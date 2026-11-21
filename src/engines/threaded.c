@@ -322,8 +322,9 @@ vm_threaded_SHR:
     vm_engine_update_logic_flags(vm, cpu->regs[decoded->rd], cpu);
     VM_THREADED_NEXT();
 vm_threaded_SAR:
-    cpu->regs[decoded->rd] = cpu->regs[decoded->rs1] >>
-        ((uint32_t)cpu->regs[decoded->rs2] & 31u);
+    cpu->regs[decoded->rd] = vm_engine_sar32(
+        cpu->regs[decoded->rs1],
+        (uint32_t)cpu->regs[decoded->rs2] & 31u);
     vm_engine_update_logic_flags(vm, cpu->regs[decoded->rd], cpu);
     VM_THREADED_NEXT();
 vm_threaded_SHLI:
@@ -374,7 +375,7 @@ vm_threaded_CMPI: {
 vm_threaded_LOAD:
     cpu->regs[decoded->rd] = (uint32_t)vm_read8_cpu(
         vm, cpu, cpu->regs[decoded->rs1] + decoded->imm);
-    vm_engine_update_zf_sf(vm, cpu->regs[decoded->rd], cpu);
+    vm_engine_update_logic_flags(vm, cpu->regs[decoded->rd], cpu);
     VM_THREADED_NEXT();
 vm_threaded_LOAD16: {
         const vm_addr_t addr = cpu->regs[decoded->rs1] + decoded->imm;
@@ -408,7 +409,7 @@ vm_threaded_LOADS16: {
 vm_threaded_LOADX:
     cpu->regs[decoded->rd] = (uint32_t)vm_read8_cpu(
         vm, cpu, cpu->regs[decoded->rs1] + cpu->regs[decoded->rs2] + decoded->imm);
-    vm_engine_update_zf_sf(vm, cpu->regs[decoded->rd], cpu);
+    vm_engine_update_logic_flags(vm, cpu->regs[decoded->rd], cpu);
     VM_THREADED_NEXT();
 vm_threaded_LOADX16: {
         const vm_addr_t addr = cpu->regs[decoded->rs1] +
@@ -473,21 +474,19 @@ vm_threaded_JNZ:
     if (!(cpu->flags & FLAG_ZF)) cpu->ip = (size_t)(vm_addr_t)decoded->imm;
     VM_THREADED_EXIT();
 vm_threaded_JG:
-    if (!(cpu->flags & FLAG_ZF) &&
-        ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF)))
+    if (!(cpu->flags & FLAG_ZF) && vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)(vm_addr_t)decoded->imm;
     VM_THREADED_EXIT();
 vm_threaded_JGE:
-    if ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF))
+    if (vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)(vm_addr_t)decoded->imm;
     VM_THREADED_EXIT();
 vm_threaded_JL:
-    if ((cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF))
+    if (!vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)(vm_addr_t)decoded->imm;
     VM_THREADED_EXIT();
 vm_threaded_JLE:
-    if ((cpu->flags & FLAG_ZF) ||
-        (cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF))
+    if ((cpu->flags & FLAG_ZF) || !vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)(vm_addr_t)decoded->imm;
     VM_THREADED_EXIT();
 vm_threaded_JC:
@@ -505,21 +504,19 @@ vm_threaded_RJNZ:
         cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, decoded->imm);
     VM_THREADED_EXIT();
 vm_threaded_RJG:
-    if (!(cpu->flags & FLAG_ZF) &&
-        ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF)))
+    if (!(cpu->flags & FLAG_ZF) && vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, decoded->imm);
     VM_THREADED_EXIT();
 vm_threaded_RJGE:
-    if ((cpu->flags & FLAG_SF) == (cpu->flags & FLAG_OF))
+    if (vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, decoded->imm);
     VM_THREADED_EXIT();
 vm_threaded_RJL:
-    if ((cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF))
+    if (!vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, decoded->imm);
     VM_THREADED_EXIT();
 vm_threaded_RJLE:
-    if ((cpu->flags & FLAG_ZF) ||
-        (cpu->flags & FLAG_SF) != (cpu->flags & FLAG_OF))
+    if ((cpu->flags & FLAG_ZF) || !vm_engine_flags_sf_eq_of(cpu->flags))
         cpu->ip = (size_t)vm_engine_rel_target_from_last_ip(cpu, decoded->imm);
     VM_THREADED_EXIT();
 vm_threaded_RJC:
