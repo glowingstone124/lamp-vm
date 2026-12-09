@@ -8,9 +8,7 @@
 #include "../flags.h"
 #include "../panic.h"
 
-void vm_engine_execute_decoded(VM *vm,
-                               VCPU *cpu,
-                               const VM_DecodedOp *decoded);
+void vm_engine_execute_instruction(VM *vm, VCPU *cpu, uint64_t inst);
 
 static inline int32_t vm_engine_add_wrap32(int32_t a, int32_t b) {
     return (int32_t)((uint32_t)a + (uint32_t)b);

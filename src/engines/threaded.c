@@ -3,7 +3,6 @@
 
 #include "engine_internal.h"
 #include "../debug.h"
-#include "../fetch.h"
 #include "../interrupt.h"
 #include "../memory.h"
 

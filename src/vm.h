@@ -256,7 +256,8 @@ typedef struct {
 #define VM_MMU_ACC_EXEC 0x04u
 #define VM_MMU_ACC_USER 0x08u
 #define VM_MMU_TLB_ENTRIES 64u
-#define VM_DECODE_CACHE_ENTRIES 256u
+#define VM_FETCH_PAGE_ENTRIES 32u
+#define VM_FETCH_WORD_ENTRIES 256u
 #define VM_THREADED_BLOCK_CACHE_ENTRIES 64u
 #define VM_THREADED_BLOCK_MAX_OPS 16u
 typedef uint32_t vm_addr_t;
@@ -343,18 +344,11 @@ typedef struct {
 
 typedef struct {
     uint64_t mmu_epoch;
-    vm_addr_t ip;
-    uint32_t host_pa;
+    vm_addr_t tag;
+    uint32_t pa;
     uint32_t mmio_epoch;
-    uint64_t inst;
-    int32_t imm;
-    uint8_t op;
-    uint8_t rd;
-    uint8_t rs1;
-    uint8_t rs2;
-    uint8_t translated;
     uint8_t valid;
-} VM_DecodeCacheEntry;
+} VM_FetchCacheEntry;
 
 typedef struct {
     vm_addr_t ip;
@@ -409,7 +403,8 @@ struct VCPU {
     int is_bsp;
     atomic_uint_fast64_t mmu_epoch;
     VM_TlbEntry tlb[VM_MMU_TLB_ENTRIES];
-    VM_DecodeCacheEntry decode_cache[VM_DECODE_CACHE_ENTRIES];
+    VM_FetchCacheEntry fetch_pages[VM_FETCH_PAGE_ENTRIES];
+    VM_FetchCacheEntry fetch_words[VM_FETCH_WORD_ENTRIES];
     VM_DecodedBlock threaded_blocks[VM_THREADED_BLOCK_CACHE_ENTRIES];
     void *jit_state;
 };

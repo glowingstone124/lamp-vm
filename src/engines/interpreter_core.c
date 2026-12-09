@@ -40,16 +40,12 @@ static inline void vm_irq_ack_input(VM *vm, uint32_t int_no) {
     vm_interrupt_eoi(vm, BSP_CORE, int_no);
 }
 
-void vm_engine_execute_decoded(VM *vm,
-                               VCPU *cpu,
-                               const VM_DecodedOp *decoded) {
-    if (!cpu || !decoded)
-        return;
-    const uint8_t op = decoded->op;
-    const uint8_t rd = decoded->rd;
-    const uint8_t rs1 = decoded->rs1;
-    const uint8_t rs2 = decoded->rs2;
-    const int32_t imm = decoded->imm;
+void vm_engine_execute_instruction(VM *vm, VCPU *cpu, uint64_t inst) {
+    const uint8_t op = (uint8_t)(inst >> 56);
+    const uint8_t rd = (uint8_t)(inst >> 48);
+    const uint8_t rs1 = (uint8_t)(inst >> 40);
+    const uint8_t rs2 = (uint8_t)(inst >> 32);
+    const int32_t imm = (int32_t)(uint32_t)inst;
     if (cpu->core_id >= 0 && cpu->core_id < 32 && g_vfork_trace_steps[cpu->core_id] > 0) {
         g_vfork_trace_steps[cpu->core_id]--;
         fprintf(stderr,
