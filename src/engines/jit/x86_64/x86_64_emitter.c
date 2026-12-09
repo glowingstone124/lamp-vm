@@ -765,11 +765,11 @@ void x64_emit_chain_reg_no_flush(X64Emitter *e,
     x64_emit_cmp_r32_imm32(e, X64_R13, (int32_t)VM_JIT_NATIVE_LOOP_BUDGET);
     const size_t budget_miss = x64_emit_jcc_rel32(e, X64_CC_NC); /* jae */
 
-    /* idx = ((target_ip >> 3) & 2047) << 4 */
+    /* ((target_ip >> 3) & MASK) * 16 == (target_ip & (MASK << 3)) * 2. */
+    _Static_assert(sizeof(VmJitDispatchEntry) == 16u, "dispatch entry size");
     x64_emit_mov_r32_r32(e, X64_RCX, X64_RDI);
-    x64_emit_shift_r32_imm8(e, 5u, X64_RCX, 3u); /* shr ecx, 3 */
-    x64_emit_and_r32_imm32(e, X64_RCX, VM_JIT_DISPATCH_MASK);
-    x64_emit_shift_r32_imm8(e, 4u, X64_RCX, 4u); /* shl ecx, 4 (*16) */
+    x64_emit_and_r32_imm32(e, X64_RCX, VM_JIT_DISPATCH_MASK << 3u);
+    x64_emit_add_r32_r32(e, X64_RCX, X64_RCX);
 
     x64_emit_cmp_sib32_r32(e, X64_R14, X64_RCX,
                            (int32_t)VM_JIT_CTX_DISPATCH_OFFSET, X64_RDI);
@@ -797,8 +797,34 @@ void x64_emit_chain_reg(X64Emitter *e, unsigned target_reg, vm_addr_t last_ip) {
 }
 
 void x64_emit_chain_const(X64Emitter *e, vm_addr_t target_ip, vm_addr_t last_ip) {
-    x64_emit_mov_r32_imm32(e, X64_RDI, target_ip);
-    x64_emit_chain_reg(e, X64_RDI, last_ip);
+    x64_emit_flush_dirty_regs(e);
+    if (target_ip != UINT32_MAX) {
+        const uint32_t index = (target_ip >> 3u) & VM_JIT_DISPATCH_MASK;
+        const int32_t slot = (int32_t)(VM_JIT_CTX_DISPATCH_OFFSET +
+                                     index * sizeof(VmJitDispatchEntry));
+
+        x64_emit_cmp_r32_imm32(e, X64_R13, (int32_t)VM_JIT_NATIVE_LOOP_BUDGET);
+        const size_t budget_miss = x64_emit_jcc_rel32(e, X64_CC_NC);
+        /* CMP dword ptr [r14 + slot.start_ip], target_ip. The slot is known
+         * when compiling the branch; its tag still guards aliasing/eviction. */
+        x64_emit_rex(e, 0, 0, 0, X64_R14, 0);
+        x64_emit_u8(e, 0x81u);
+        x64_emit_modrm_disp(e, 7u, X64_R14,
+                            slot + (int32_t)offsetof(VmJitDispatchEntry, start_ip));
+        x64_emit_u32(e, target_ip);
+        const size_t tag_miss = x64_emit_jcc_rel32(e, X64_CC_NZ);
+        /* JMP qword ptr [r14 + slot.chain_entry]. */
+        x64_emit_rex(e, 0, 0, 0, X64_R14, 0);
+        x64_emit_u8(e, 0xFFu);
+        x64_emit_modrm_disp(e, 4u, X64_R14,
+                            slot + (int32_t)offsetof(VmJitDispatchEntry, chain_entry));
+
+        x64_patch_rel32_to(e, budget_miss, e->count);
+        x64_patch_rel32_to(e, tag_miss, e->count);
+    }
+    x64_emit_guest_position_raw(e, last_ip, target_ip);
+    const size_t exit_br = x64_emit_jmp_rel32(e);
+    x64_add_fixup(e, X64_FIXUP_TARGET_EXIT, exit_br, 0u);
 }
 
 uint32_t x64_add_stub(X64Emitter *e, const X64ColdStub *stub) {
