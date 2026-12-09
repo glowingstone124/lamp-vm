@@ -31,7 +31,7 @@ void disable_raw_mode(void);
 
 int get_key_nonblocking(void);
 
-void vm_handle_keyboard(VM *vm);
+void vm_handle_keyboard(VM *vm, int *pending_byte);
 
 void flush_screen_final(void);
 

@@ -72,5 +72,9 @@ if(Python3_Interpreter_FOUND)
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/vnc_keyboard_test.py
                         $<TARGET_FILE:lampvm> ${engine})
         set_tests_properties(vnc_keyboard_${engine} PROPERTIES LABELS "device;vnc" TIMEOUT 30)
+        add_test(NAME serial_input_${engine}
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/serial_input_test.py
+                        $<TARGET_FILE:lampvm> ${engine})
+        set_tests_properties(serial_input_${engine} PROPERTIES LABELS "device;serial" TIMEOUT 30)
     endforeach()
 endif()

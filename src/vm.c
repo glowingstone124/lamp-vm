@@ -405,8 +405,9 @@ static void vm_run_serial(VM *vm) {
         created_threads++;
     }
 
+    int pending_stdin = -1;
     while (!atomic_is_vm_stopped(vm)) {
-        vm_handle_keyboard(vm);
+        vm_handle_keyboard(vm, &pending_stdin);
         usleep(1000);
     }
 

@@ -34,7 +34,7 @@ void enable_raw_mode(void) {
 void disable_raw_mode(void) { tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios); }
 
 int get_key_nonblocking(void) {
-    char c;
+    unsigned char c;
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
         (void)fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
@@ -45,18 +45,25 @@ int get_key_nonblocking(void) {
     return -1;
 }
 
-void vm_handle_keyboard(VM *vm) {
+void vm_handle_keyboard(VM *vm, int *pending_byte) {
     for (;;) {
-        int c = get_key_nonblocking();
-        if (c == -1) {
-            break;
+        int c = *pending_byte;
+        if (c < 0) {
+            c = get_key_nonblocking();
+            if (c < 0) return;
+            if (c == '\r') c = '\n';
         }
-        if (c == '\r') {
-            c = '\n';
+
+        /* Do not drain any more host bytes until the guest has accepted
+         * this one. Keep it across polling iterations to preserve order. */
+        if (!vm_serial_rx_enqueue(vm, (uint8_t)c)) {
+            *pending_byte = c;
+            return;
         }
+
+        *pending_byte = -1;
         if (console_trace_enabled()) {
-            fprintf(stderr, "[console stdin] rx=0x%02x\n", (unsigned)(uint8_t)c);
+            fprintf(stderr, "[console stdin] rx=0x%02x\n", (unsigned)c);
         }
-        (void)vm_serial_rx_enqueue(vm, (uint8_t)c);
     }
 }
