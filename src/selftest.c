@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #include "io_devices/pcie/pcie.h"
 #include "runtime_stats.h"
 
+enum { SELFTEST_SKIP = -1 };
 static VmExecutionEngine g_selftest_engine = VM_ENGINE_CLASSIC;
 
 static VM *selftest_vm_create(size_t memory_size,
@@ -48,7 +50,7 @@ static VM *selftest_vm_create(size_t memory_size,
 
 static int run_selftest_disk_error_completion(void) {
 #if defined(_WIN32)
-    return 1;
+    return SELFTEST_SKIP;
 #else
     char path[] = "/tmp/lampvm-disk-selftest-XXXXXX";
     int fd = mkstemp(path);
@@ -109,7 +111,7 @@ static int run_selftest_startap_cpuid(void) {
         INST(OP_MOVI, 2, 0, 0, ap_entry),             /* r2 = ap entry */
         INST(OP_STARTAP, 1, 2, 0, 0),                 /* start AP1 */
         INST(OP_MOVI, 4, 0, 0, flag_addr),            /* r4 = flag addr */
-        INST(OP_LOAD32, 3, 4, 0, 0),                  /* r3 = *flag */
+        INST(OP_LDAR, 3, 4, 0, 0),                    /* r3 = *flag */
         INST(OP_CMPI, 3, 0, 0, 1),                    /* r3 == 1 ? */
         INST(OP_JNZ, 0, 0, 0, PROGRAM_BASE + 4 * 8),  /* loop */
         INST(OP_HALT, 0, 0, 0, 0),
@@ -119,14 +121,13 @@ static int run_selftest_startap_cpuid(void) {
         /* AP entry */
         INST(OP_CPUID, 5, 0, 0, 0),                   /* r5 = core_id */
         INST(OP_MOVI, 6, 0, 0, flag_addr),
-        INST(OP_STORE32, 5, 6, 0, 0),                 /* *flag = core_id */
+        INST(OP_STLR, 5, 6, 0, 0),                    /* *flag = core_id */
         INST(OP_PAUSE, 0, 0, 0, 0),
         INST(OP_JMP, 0, 0, 0, ap_entry + 3 * 8),
     };
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 2);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 2000);
     uint32_t v = vm_read32(vm, flag_addr);
@@ -146,34 +147,33 @@ static int run_selftest_ipi(void) {
         INST(OP_MOVI, 2, 0, 0, ap_entry),
         INST(OP_STARTAP, 1, 2, 0, 0),
         INST(OP_MOVI, 10, 0, 0, ready_addr),
-        INST(OP_LOAD32, 11, 10, 0, 0),
+        INST(OP_LDAR, 11, 10, 0, 0),
         INST(OP_CMPI, 11, 0, 0, 1),
         INST(OP_JNZ, 0, 0, 0, PROGRAM_BASE + 4 * 8),
         INST(OP_MOVI, 12, 0, 0, 5),                   /* vector=5 */
         INST(OP_IPI, 1, 12, 0, 0),                    /* send IPI to core1 */
         INST(OP_MOVI, 13, 0, 0, ipi_addr),
-        INST(OP_LOAD32, 14, 13, 0, 0),
+        INST(OP_LDAR, 14, 13, 0, 0),
         INST(OP_CMPI, 14, 0, 0, 1),
         INST(OP_JNZ, 0, 0, 0, PROGRAM_BASE + 10 * 8),
         INST(OP_HALT, 0, 0, 0, 0),
         /* AP entry */
         INST(OP_MOVI, 6, 0, 0, ready_addr),
         INST(OP_MOVI, 7, 0, 0, 1),
-        INST(OP_STORE32, 7, 6, 0, 0),
+        INST(OP_STLR, 7, 6, 0, 0),
         INST(OP_PAUSE, 0, 0, 0, 0),
         INST(OP_JMP, 0, 0, 0, ap_entry + 3 * 8),
         INST(OP_PAUSE, 0, 0, 0, 0),
         /* ISR(vector=5) */
         INST(OP_MOVI, 8, 0, 0, ipi_addr),
         INST(OP_MOVI, 9, 0, 0, 1),
-        INST(OP_STORE32, 9, 8, 0, 0),
+        INST(OP_STLR, 9, 8, 0, 0),
         INST(OP_IRET, 0, 0, 0, 0),
     };
 
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 2);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     register_isr(vm, 5, isr_entry);
     int ok = vm_run_headless(vm, 2500);
@@ -196,7 +196,7 @@ static int run_selftest_mmu_percpu_root(void) {
         INST(OP_MOVI, 11, 0, 0, 0x00111000),
         INST(OP_STORE32, 11, 10, 0, 0),                        /* BSP writes root */
         INST(OP_MOVI, 12, 0, 0, ap_done_addr),
-        INST(OP_LOAD32, 13, 12, 0, 0),
+        INST(OP_LDAR, 13, 12, 0, 0),
         INST(OP_CMPI, 13, 0, 0, 1),
         INST(OP_JNZ, 0, 0, 0, PROGRAM_BASE + 7 * 8),           /* wait AP done */
         INST(OP_LOAD32, 14, 10, 0, 0),                         /* read BSP root */
@@ -216,7 +216,7 @@ static int run_selftest_mmu_percpu_root(void) {
         INST(OP_STORE32, 22, 23, 0, 0),
         INST(OP_MOVI, 24, 0, 0, ap_done_addr),
         INST(OP_MOVI, 25, 0, 0, 1),
-        INST(OP_STORE32, 25, 24, 0, 0),
+        INST(OP_STLR, 25, 24, 0, 0),
         INST(OP_PAUSE, 0, 0, 0, 0),
         INST(OP_JMP, 0, 0, 0, ap_entry + 9 * 8),
     };
@@ -225,7 +225,6 @@ static int run_selftest_mmu_percpu_root(void) {
     if (!vm) {
         return 0;
     }
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 2500);
     uint32_t bsp_root = vm_read32(vm, bsp_root_addr);
@@ -566,7 +565,6 @@ static int run_selftest_relctrl(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -603,7 +601,6 @@ static int run_selftest_zero_branch_flags(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -638,7 +635,6 @@ static int run_selftest_callr_unused_fields(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -706,7 +702,6 @@ static int run_selftest_atomic_conformance(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -760,7 +755,6 @@ static int run_selftest_div0_interrupt_conformance(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     register_isr(vm, INT_DIVIDE_BY_ZERO, isr_entry);
     int ok = vm_run_headless(vm, 1000);
@@ -810,7 +804,6 @@ static int run_selftest_load16_signext_conformance(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -862,7 +855,6 @@ static int run_selftest_indexed_rw_width_conformance(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -918,7 +910,6 @@ static int run_selftest_relcond_extended_conformance(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     int ok = vm_run_headless(vm, 1000);
     uint32_t flag = vm_read32(vm, flag_addr);
@@ -966,7 +957,6 @@ static int run_selftest_inti_imm_conformance(void) {
     VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]), NULL, 0, NULL, 1);
     if (!vm)
         return 0;
-    disk_init(vm, "./disk.img");
     init_ivt(vm);
     register_isr(vm, 9, isr_entry);
     int ok = vm_run_headless(vm, 1000);
@@ -2018,72 +2008,6 @@ static int run_selftest_sar_and_signed_branch_conformance(void) {
     return ok;
 }
 
-static int run_selftests_for_engine(VmExecutionEngine engine) {
-    g_selftest_engine = engine;
-    int ok1 = run_selftest_startap_cpuid();
-    int ok2 = run_selftest_ipi();
-    int ok3 = run_selftest_mmu_percpu_root();
-    int ok4 = run_selftest_relctrl();
-    int ok5 = run_selftest_zero_branch_flags();
-    int ok6 = run_selftest_callr_unused_fields();
-    int ok7 = run_selftest_atomic_conformance();
-    int ok8 = run_selftest_div0_interrupt_conformance();
-    int ok9 = run_selftest_load16_signext_conformance();
-    int ok10 = run_selftest_indexed_rw_width_conformance();
-    int ok11 = run_selftest_relcond_extended_conformance();
-    int ok12 = run_selftest_inti_imm_conformance();
-    int ok13 = run_selftest_ps2_controller();
-    int ok14 = run_selftest_fb_accel();
-    int ok15 = run_selftest_iommu_paged_translation();
-    int ok16 = run_selftest_pcie_enumeration();
-    int ok17 = run_selftest_nat_rx_queue();
-    int ok18 = run_selftest_pci_ethernet();
-    int ok19 = run_selftest_pci_gpu();
-    int ok20 = run_selftest_pci_audio_dma();
-    int ok21 = run_selftest_runtime_stats();
-    int ok22 = run_selftest_cpu_pacing();
-    int ok23 = run_selftest_mmu_global_tlb_flush();
-    int ok24 = run_selftest_integer_flag_edges();
-    int ok25 = run_selftest_memcpy();
-    int ok26 = run_selftest_sar_and_signed_branch_conformance();
-
-    printf("[selftest] engine=%s\n",
-           engine == VM_ENGINE_CACHED ? "cached" :
-           (engine == VM_ENGINE_THREADED ? "threaded" :
-            (engine == VM_ENGINE_JIT ? "jit" : "classic")));
-    printf("[selftest] startap_cpuid: %s\n", ok1 ? "PASS" : "FAIL");
-    printf("[selftest] ipi: %s\n", ok2 ? "PASS" : "FAIL");
-    printf("[selftest] mmu_percpu_root: %s\n", ok3 ? "PASS" : "FAIL");
-    printf("[selftest] relctrl: %s\n", ok4 ? "PASS" : "FAIL");
-    printf("[selftest] zero_branch_flags: %s\n", ok5 ? "PASS" : "FAIL");
-    printf("[selftest] callr_unused_fields: %s\n", ok6 ? "PASS" : "FAIL");
-    printf("[selftest] atomic_conformance: %s\n", ok7 ? "PASS" : "FAIL");
-    printf("[selftest] div0_interrupt_conformance: %s\n", ok8 ? "PASS" : "FAIL");
-    printf("[selftest] load16_signext_conformance: %s\n", ok9 ? "PASS" : "FAIL");
-    printf("[selftest] indexed_rw_width_conformance: %s\n", ok10 ? "PASS" : "FAIL");
-    printf("[selftest] relcond_extended_conformance: %s\n", ok11 ? "PASS" : "FAIL");
-    printf("[selftest] inti_imm_conformance: %s\n", ok12 ? "PASS" : "FAIL");
-    printf("[selftest] ps2_controller: %s\n", ok13 ? "PASS" : "FAIL");
-    printf("[selftest] fb_accel: %s\n", ok14 ? "PASS" : "FAIL");
-    printf("[selftest] iommu_paged_translation: %s\n", ok15 ? "PASS" : "FAIL");
-    printf("[selftest] pcie_enumeration: %s\n", ok16 ? "PASS" : "FAIL");
-    printf("[selftest] nat_rx_queue: %s\n", ok17 ? "PASS" : "FAIL");
-    printf("[selftest] pci_ethernet: %s\n", ok18 ? "PASS" : "FAIL");
-    printf("[selftest] pci_gpu: %s\n", ok19 ? "PASS" : "FAIL");
-    printf("[selftest] pci_audio_dma: %s\n", ok20 ? "PASS" : "FAIL");
-    printf("[selftest] runtime_stats: %s\n", ok21 ? "PASS" : "FAIL");
-    printf("[selftest] cpu_pacing: %s\n", ok22 ? "PASS" : "FAIL");
-    printf("[selftest] mmu_global_tlb_flush: %s\n", ok23 ? "PASS" : "FAIL");
-    printf("[selftest] integer_flag_edges: %s\n", ok24 ? "PASS" : "FAIL");
-    printf("[selftest] memcpy: %s\n", ok25 ? "PASS" : "FAIL");
-    printf("[selftest] sar_and_signed_branch_conformance: %s\n",
-           ok26 ? "PASS" : "FAIL");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 &&
-            ok10 && ok11 && ok12 && ok13 && ok14 && ok15 && ok16 && ok17 &&
-            ok18 && ok19 && ok20 && ok21 && ok22 && ok23 && ok24 && ok25 &&
-            ok26) ? 0 : 1;
-}
-
 static int run_selftest_jit_code_arena(void) {
     VmJitCodeArena arena;
     VmJitCode code;
@@ -2287,7 +2211,7 @@ static int run_selftest_jit_flag_materialization(void) {
     int ok = 1;
 
     if (!backend->available()) {
-        return 1;
+        return SELFTEST_SKIP;
     }
     const uint64_t program[] = { INST(OP_HALT, 0, 0, 0, 0) };
     VM *vm = vm_create(MEM_SIZE, program, 1u, NULL, 0, NULL, 1);
@@ -2409,58 +2333,222 @@ static int run_selftest_jit_cross_page_smc(void) {
     return ok;
 }
 
-int run_selftests(void) {
-    const int disk_error_completion_ok = run_selftest_disk_error_completion();
-    printf("[selftest] disk_error_completion: %s\n",
-           disk_error_completion_ok ? "PASS" : "FAIL");
-    const int classic_ok =
-        run_selftests_for_engine(VM_ENGINE_CLASSIC) == 0;
-    const int cached_ok =
-        run_selftests_for_engine(VM_ENGINE_CACHED) == 0;
-    const int threaded_ok =
-        run_selftests_for_engine(VM_ENGINE_THREADED) == 0;
-    const int jit_ok =
-        run_selftests_for_engine(VM_ENGINE_JIT) == 0;
-    const int invalidation_ok =
-        run_selftest_fetch_invalidation(VM_ENGINE_CACHED);
-    const int jit_invalidation_ok =
-        run_selftest_fetch_invalidation(VM_ENGINE_JIT);
-    const int jit_code_arena_ok = run_selftest_jit_code_arena();
-    const int ram_page_generations_ok =
-        run_selftest_ram_page_generations();
-    const int jit_region_control_flow_ok =
-        run_selftest_jit_region_control_flow();
-    const int jit_store_side_exit_ok = run_selftest_jit_store_side_exit();
-    const int jit_bitwise_lowering_ok =
-        run_selftest_jit_bitwise_lowering();
-    const int jit_flag_materialization_ok =
-        run_selftest_jit_flag_materialization();
-    const int jit_cross_page_smc_ok = run_selftest_jit_cross_page_smc();
-    printf("[selftest] cached_fetch_invalidation: %s\n",
-           invalidation_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_block_invalidation: %s\n",
-           jit_invalidation_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_code_arena: %s\n",
-           jit_code_arena_ok ? "PASS" : "FAIL");
-    printf("[selftest] ram_page_generations: %s\n",
-           ram_page_generations_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_region_control_flow: %s\n",
-           jit_region_control_flow_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_store_side_exit: %s\n",
-           jit_store_side_exit_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_bitwise_lowering: %s\n",
-           jit_bitwise_lowering_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_flag_materialization: %s\n",
-           jit_flag_materialization_ok ? "PASS" : "FAIL");
-    printf("[selftest] jit_cross_page_smc: %s\n",
-           jit_cross_page_smc_ok ? "PASS" : "FAIL");
-    g_selftest_engine = VM_ENGINE_CLASSIC;
-    return (disk_error_completion_ok && classic_ok && cached_ok && threaded_ok && jit_ok &&
-            invalidation_ok && jit_invalidation_ok && jit_code_arena_ok &&
-            ram_page_generations_ok && jit_region_control_flow_ok &&
-            jit_store_side_exit_ok && jit_bitwise_lowering_ok &&
-            jit_flag_materialization_ok && jit_cross_page_smc_ok) ? 0 : 1;
+static uint32_t selftest_next_u32(uint32_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    return *state;
 }
+
+static int64_t selftest_signed32(uint32_t value) {
+    return (value & 0x80000000u) ? (int64_t)value - (INT64_C(1) << 32)
+                                 : (int64_t)value;
+}
+
+/* Independent scalar oracle, not an agreement check between engines that
+ * share the same interpreter. Reuse the same code across inputs to also
+ * exercise warmed decode/JIT caches. */
+static int run_selftest_seeded_alu(void) {
+    static const uint32_t edges[] = {
+        0u, 1u, 31u, 32u, 63u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu,
+    };
+    const uint64_t program[] = {
+        INST(OP_ADD, 1, 1, 2, 0),     /* destination aliases first input */
+        INST(OP_SUB, 2, 1, 2, 0),     /* destination aliases second input */
+        INST(OP_XOR, 3, 1, 2, 0),
+        INST(OP_ROR, 4, 3, 4, 0),     /* destination aliases shift count */
+        INST(OP_ADD, 5, 1, 2, 0),
+        INST(OP_HALT, 0, 0, 0, 0),
+    };
+    const size_t instruction_count = sizeof(program) / sizeof(program[0]);
+    const size_t edge_count = sizeof(edges) / sizeof(edges[0]);
+    const uint32_t preserved = FLAG_PF | FLAG_AF;
+    VM *vm = vm_create(MEM_SIZE, program, instruction_count, NULL, 0, NULL, 1);
+    if (!vm) {
+        return 0;
+    }
+
+    VCPU *cpu = &vm->cpus[0];
+    uint32_t seed = 0x873E1C5Du;
+    int ok = 1;
+    for (size_t i = 0; i < edge_count * edge_count + 128u; i++) {
+        const int edge = i < edge_count * edge_count;
+        const uint32_t a = edge ? edges[i / edge_count] : selftest_next_u32(&seed);
+        const uint32_t b = edge ? edges[i % edge_count] : selftest_next_u32(&seed);
+        const uint32_t shift_input = edge ? b : selftest_next_u32(&seed);
+        const unsigned shift = shift_input % 32u;
+        const uint32_t sum = a + b;
+        const uint32_t bits = sum ^ a;
+        const uint32_t rotated = shift ? (bits >> shift) | (bits << (32u - shift))
+                                       : bits;
+        const uint64_t wide_sum = (uint64_t)sum + a;
+        const uint32_t low_sum = (uint32_t)wide_sum;
+        const int64_t signed_sum = selftest_signed32(sum) + selftest_signed32(a);
+        uint32_t expected_flags = preserved;
+        if (wide_sum > UINT32_MAX) {
+            expected_flags |= FLAG_CF;
+        }
+        if (low_sum == 0u) {
+            expected_flags |= FLAG_ZF;
+        }
+        if (selftest_signed32(low_sum) < 0) {
+            expected_flags |= FLAG_SF;
+        }
+        if (signed_sum < INT32_MIN || signed_sum > INT32_MAX) {
+            expected_flags |= FLAG_OF;
+        }
+
+        cpu->ip = PROGRAM_BASE;
+        cpu->last_ip = PROGRAM_BASE;
+        cpu->regs[1] = a;
+        cpu->regs[2] = b;
+        cpu->regs[4] = shift_input;
+        cpu->flags = preserved | FLAG_CF | FLAG_ZF | FLAG_SF | FLAG_OF;
+        atomic_store_explicit(&vm->stop_flags, 0u, memory_order_release);
+        uint32_t retired = 0u;
+        for (size_t step = 0; step < instruction_count &&
+             !atomic_is_vm_stopped(vm); step++) {
+            retired += vm_engine_execute_quantum(vm, cpu);
+        }
+        if (!atomic_is_vm_stopped(vm) || atomic_is_vm_panicked(vm) ||
+            retired != instruction_count || cpu->regs[1] != sum ||
+            cpu->regs[2] != a || cpu->regs[3] != bits ||
+            cpu->regs[4] != rotated || cpu->regs[5] != low_sum ||
+            cpu->flags != expected_flags) {
+            fprintf(stderr,
+                    "seeded_alu[%zu]: a=0x%08" PRIx32 ", b=0x%08" PRIx32
+                    ", shift=0x%08" PRIx32 "\n"
+                    "  r1-r5 actual:   %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+                    " %08" PRIx32 " %08" PRIx32 "\n"
+                    "  r1-r5 expected: %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+                    " %08" PRIx32 " %08" PRIx32 "\n"
+                    "  flags=0x%x (expected 0x%" PRIx32 "), retired=%" PRIu32
+                    " (expected %zu)\n",
+                    i, a, b, shift_input, cpu->regs[1], cpu->regs[2],
+                    cpu->regs[3], cpu->regs[4], cpu->regs[5], sum, a, bits,
+                    rotated, low_sum, cpu->flags, expected_flags,
+                    retired, instruction_count);
+            ok = 0;
+            break;
+        }
+    }
+    vm_destroy(vm);
+    return ok;
+}
+
+static int run_selftest_cached_fetch_invalidation(void) {
+    return run_selftest_fetch_invalidation(VM_ENGINE_CACHED);
+}
+
+static int run_selftest_jit_block_invalidation(void) {
+    return run_selftest_fetch_invalidation(VM_ENGINE_JIT);
+}
+
+typedef struct {
+    const char *name;
+    int (*run)(void);
+    unsigned engine_mask;
+} VmSelftestCase;
+
+#define ENGINE_BIT(engine) (1u << (engine))
+#define ENGINE_CASE(name) { #name, run_selftest_##name, ~0u }
+#define CASE_FOR(engine, name) { #name, run_selftest_##name, ENGINE_BIT(engine) }
+static const VmSelftestCase selftest_cases[] = {
+    CASE_FOR(VM_ENGINE_CLASSIC, disk_error_completion),
+    ENGINE_CASE(startap_cpuid),
+    ENGINE_CASE(ipi),
+    ENGINE_CASE(mmu_percpu_root),
+    ENGINE_CASE(relctrl),
+    ENGINE_CASE(zero_branch_flags),
+    ENGINE_CASE(callr_unused_fields),
+    ENGINE_CASE(atomic_conformance),
+    ENGINE_CASE(div0_interrupt_conformance),
+    ENGINE_CASE(load16_signext_conformance),
+    ENGINE_CASE(indexed_rw_width_conformance),
+    ENGINE_CASE(relcond_extended_conformance),
+    ENGINE_CASE(inti_imm_conformance),
+    ENGINE_CASE(ps2_controller),
+    ENGINE_CASE(fb_accel),
+    ENGINE_CASE(iommu_paged_translation),
+    ENGINE_CASE(pcie_enumeration),
+    ENGINE_CASE(nat_rx_queue),
+    ENGINE_CASE(pci_ethernet),
+    ENGINE_CASE(pci_gpu),
+    ENGINE_CASE(pci_audio_dma),
+    ENGINE_CASE(runtime_stats),
+    ENGINE_CASE(cpu_pacing),
+    ENGINE_CASE(mmu_global_tlb_flush),
+    ENGINE_CASE(integer_flag_edges),
+    ENGINE_CASE(memcpy),
+    ENGINE_CASE(sar_and_signed_branch_conformance),
+    ENGINE_CASE(seeded_alu),
+    CASE_FOR(VM_ENGINE_CACHED, cached_fetch_invalidation),
+    CASE_FOR(VM_ENGINE_JIT, jit_block_invalidation),
+    CASE_FOR(VM_ENGINE_JIT, jit_code_arena),
+    CASE_FOR(VM_ENGINE_JIT, ram_page_generations),
+    CASE_FOR(VM_ENGINE_JIT, jit_region_control_flow),
+    CASE_FOR(VM_ENGINE_JIT, jit_store_side_exit),
+    CASE_FOR(VM_ENGINE_JIT, jit_bitwise_lowering),
+    CASE_FOR(VM_ENGINE_JIT, jit_flag_materialization),
+    CASE_FOR(VM_ENGINE_JIT, jit_cross_page_smc),
+};
+#undef CASE_FOR
+#undef ENGINE_CASE
+
+int run_selftests(const VmSelftestOptions *options) {
+    static const struct {
+        const char *name;
+        VmExecutionEngine engine;
+    } engines[] = {
+        { "classic", VM_ENGINE_CLASSIC },
+        { "cached", VM_ENGINE_CACHED },
+        { "threaded", VM_ENGINE_THREADED },
+        { "jit", VM_ENGINE_JIT },
+    };
+    unsigned passed = 0u, failed = 0u, skipped = 0u, matched = 0u;
+    for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); i++) {
+        const VmExecutionEngine engine = engines[i].engine;
+        if (options->engine_selected && engine != options->engine) {
+            continue;
+        }
+        g_selftest_engine = engine;
+        for (size_t j = 0; j < sizeof(selftest_cases) / sizeof(selftest_cases[0]); j++) {
+            const VmSelftestCase *test = &selftest_cases[j];
+            if (!(test->engine_mask & ENGINE_BIT(engine)) ||
+                (options->name && strcmp(options->name, test->name) != 0)) {
+                continue;
+            }
+            matched++;
+            if (options->list) {
+                printf("%s/%s\n", engines[i].name, test->name);
+                continue;
+            }
+            const int result = test->run();
+            const char *status;
+            if (result == SELFTEST_SKIP) {
+                status = "SKIP";
+                skipped++;
+            } else if (result) {
+                status = "PASS";
+                passed++;
+            } else {
+                status = "FAIL";
+                failed++;
+            }
+            printf("[selftest] %s/%s: %s\n", engines[i].name, test->name, status);
+        }
+    }
+    g_selftest_engine = VM_ENGINE_CLASSIC;
+    if (matched == 0u) {
+        fprintf(stderr, "No matching selftest; use 'lampvm test --list' to see available cases.\n");
+        return 2;
+    }
+    if (!options->list) {
+        printf("[selftest] %u passed, %u failed, %u skipped\n", passed, failed, skipped);
+    }
+    return failed != 0u ? 1 : 0;
+}
+#undef ENGINE_BIT
 
 static const char *benchmark_engine_name(VmExecutionEngine engine) {
     return engine == VM_ENGINE_CACHED ? "cached" :

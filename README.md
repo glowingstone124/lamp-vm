@@ -173,12 +173,12 @@ The executable supports subcommands for the common workflows:
 
 Arguments:
 - `run [program.bin]`: boot a guest program image (default: `boot.bin`)
-- `test`: run built-in SMP tests and exit
+- `test`: run the built-in VM conformance suite and exit
 - `help`: show usage and examples
 - `--cores <n>` / `--smp <n>`: CPU worker thread count in `[1, 32]` (default: `1`)
 - `--cpu-mhz <n>`: per-vCPU execution cap in `[1, 10000]` MHz (default: `100`)
 - `--engine <name>`: select `classic`, `cached`, `threaded`, or experimental
-  `jit` (ARM64 Tier 0; unsupported targets/instructions fall back to `cached`)
+  `jit` (unsupported hosts or instructions fall back to the interpreter)
 - serial input/output uses the invoking host terminal; the Kotlin debugger
   provides the graphical serial terminal and framebuffer window
 - `--net <mode>`: ethernet backend: `null`, `nat`, or `udp:<bind-port>:<peer-port>`
@@ -203,11 +203,40 @@ show startup, device-registration, and VNC messages; errors remain visible.
 The old SDL serial and display frontends have been removed. SDL remains a VM
 runtime dependency for timing, thread priority, and audio support.
 
-Run selftests:
+## Test suite
+
+With the normal CMake build (CTest is enabled by default on Unix):
 
 ```bash
-./build/lampvm test
+ctest --test-dir build --output-on-failure       # VM and host-device tests
+ctest --test-dir build -L vm --output-on-failure
+ctest --test-dir build -L device --output-on-failure
+./build/lampvm test                             # built-in suite, all engines
+./build/lampvm test --list                      # list engine/case pairs
+./build/lampvm test --engine jit --case seeded_alu
+./build/lampvm test --case seeded_alu           # one case across all engines
 ```
+
+The built-in suites cover ISA results and flags, memory and invalidation, SMP
+and interrupts, and device integration. They require no guest boot image and
+do not create a disk image in the working directory. The seeded ALU case checks each engine
+against expected register/flag values and retired instruction counts, not just
+against the other engines. Host-device CTest entries cover async I/O, loopback
+NAT, and software GPU rendering; optional native GPU tests can report a skip
+when their backend is unavailable.
+
+Initialize the pinned Octans submodule with `git submodule update --init kernel`
+and rerun CMake to include the guest-network test (`-L guest`). The VM and
+host-device suites do not require submodules. CMake emits a notice when it omits
+the guest-network test. Configure with `-DVM_ASAN=ON -DVM_UBSAN=ON` for a
+sanitizer build. Sanitizers instrument the host C code, not generated JIT
+instructions.
+
+To extend the built-in suite, add a `run_selftest_…` case in `src/selftest.c`
+and register it once in `selftest_cases`: use `ENGINE_CASE` for a shared
+expectation or `CASE_FOR` for a backend-specific check. Return 1 for pass, 0 for
+failure, or `SELFTEST_SKIP` when a prerequisite is unavailable. The CLI exits
+with 1 on a test failure and 2 when a filter matches no cases.
 
 ## Virtual CPU Clock Model
 

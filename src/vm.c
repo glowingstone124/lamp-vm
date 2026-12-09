@@ -961,6 +961,7 @@ typedef struct {
     uint32_t cpu_mhz;
     size_t memory_mb;
     VmExecutionEngine execution_engine;
+    VmSelftestOptions selftest;
 } VmCliOptions;
 
 static void vm_cli_options_init(VmCliOptions *options) {
@@ -971,6 +972,7 @@ static void vm_cli_options_init(VmCliOptions *options) {
     options->cpu_mhz = VM_DEFAULT_CPU_MHZ;
     options->memory_mb = MEM_SIZE / (1024u * 1024u);
     options->execution_engine = VM_ENGINE_CLASSIC;
+    options->selftest = (VmSelftestOptions){0};
 }
 
 static void print_usage(const char *prog) {
@@ -978,7 +980,7 @@ static void print_usage(const char *prog) {
     printf("\n");
     printf("Usage:\n");
     printf("  %s run [program.bin] [options]\n", prog);
-    printf("  %s test\n", prog);
+    printf("  %s test [--engine <name>] [--case <name>] [--list]\n", prog);
     printf("  %s benchmark\n", prog);
     printf("  %s help\n", prog);
     printf("\n");
@@ -999,6 +1001,11 @@ static void print_usage(const char *prog) {
            VM_DEFAULT_CPU_MHZ);
     printf("  --engine <name>          execution engine: classic, cached, threaded, or jit (default: classic)\n");
     printf("  --net <mode>             ethernet backend: null, nat, or udp:<bind-port>:<peer-port>\n");
+    printf("\n");
+    printf("Test options:\n");
+    printf("  --engine <name>          test only this engine (default: all)\n");
+    printf("  --case <name>            test only the case with this exact name\n");
+    printf("  --list                   list matching engine/case pairs without running them\n");
     printf("\n");
     printf("Compatibility alias: --selftest\n");
 }
@@ -1130,6 +1137,17 @@ static int parse_cli_options(int argc, char **argv, VmCliOptions *options) {
                 return 0;
             }
             i++;
+            options->selftest.engine = options->execution_engine;
+            options->selftest.engine_selected = true;
+        } else if (strcmp(argv[i], "--case") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '-' ||
+                options->selftest.name) {
+                fprintf(stderr, "--case requires exactly one test name.\n");
+                return 0;
+            }
+            options->selftest.name = argv[++i];
+        } else if (strcmp(argv[i], "--list") == 0) {
+            options->selftest.list = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             options->command = VM_CLI_HELP;
             return 1;
@@ -1150,6 +1168,11 @@ static int parse_cli_options(int argc, char **argv, VmCliOptions *options) {
         }
     }
 
+    if (options->command != VM_CLI_SELFTEST &&
+        (options->selftest.name || options->selftest.list)) {
+        fprintf(stderr, "--case and --list are only available for 'lampvm test'.\n");
+        return 0;
+    }
     return 1;
 }
 
@@ -1229,7 +1252,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (options.command == VM_CLI_SELFTEST) {
-        return run_selftests();
+        return run_selftests(&options.selftest);
     }
     if (options.command == VM_CLI_BENCHMARK) {
         return run_benchmark();
