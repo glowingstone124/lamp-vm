@@ -21,7 +21,7 @@ static void x64_emit_addr_indexed(X64Emitter *e,
                                   unsigned out_reg) {
     const unsigned base = x64_read_guest_reg(e, base_guest_reg, X64_RAX);
     const unsigned idx = x64_read_guest_reg(e, idx_guest_reg, X64_RCX);
-    x64_emit_lea_r32_sib(e, out_reg, base, idx, immediate);
+    x64_emit_lea_r32_sib(e, out_reg, base, idx, 0u, immediate);
 }
 
 /*
@@ -30,19 +30,20 @@ static void x64_emit_addr_indexed(X64Emitter *e,
  * Preserves R8, RSI, RDI, and all cached guest registers.
  */
 static void x64_emit_fast_tlb_probe(X64Emitter *e,
-                                    unsigned align_mask,
+                                    uint8_t align_mask,
                                     int is_write,
                                     uint32_t stub_idx) {
     if (align_mask != 0u) {
-        x64_emit_test_r32_imm32(e, X64_R8, align_mask);
+        x64_emit_test_r8_imm8(e, X64_R8, align_mask);
         const size_t align_br = x64_emit_jcc_rel32(e, X64_CC_NZ);
         x64_add_fixup(e, X64_FIXUP_TARGET_STUB, align_br, stub_idx);
     }
 
     x64_emit_mov_r32_r32(e, X64_RDX, X64_R8);
     x64_emit_shift_r32_imm8(e, 5u, X64_RDX, VM_RAM_PAGE_SHIFT); /* edx = vpn */
-    x64_emit_mov_r32_r32(e, X64_RCX, X64_RDX);
-    x64_emit_and_r32_imm32(e, X64_RCX, VM_JIT_FAST_TLB_MASK);
+    _Static_assert(VM_JIT_FAST_TLB_BITS == 8u, "Fast-TLB slot index is a byte");
+    _Static_assert(sizeof(VmJitFastTlbEntry) == 16u, "Fast-TLB entry size");
+    x64_emit_movzx_r32_r8(e, X64_RCX, X64_RDX); /* ecx = vpn & 255 */
     x64_emit_shift_r32_imm8(e, 4u, X64_RCX, 4u); /* * 16 */
 
     const int32_t vpn_disp =
@@ -58,7 +59,7 @@ static void x64_emit_fast_tlb_probe(X64Emitter *e,
 static void x64_emit_load(X64Emitter *e,
                           const VM_DecodedOp *op,
                           X64StubKind stub_kind,
-                          unsigned align_mask,
+                          uint8_t align_mask,
                           int indexed) {
     if (!x64_guest_reg_valid(op->rd) ||
         !x64_guest_reg_valid(op->rs1) ||
@@ -147,7 +148,7 @@ static void x64_emit_load(X64Emitter *e,
 static void x64_emit_store(X64Emitter *e,
                            const VM_DecodedOp *op,
                            X64StubKind stub_kind,
-                           unsigned align_mask,
+                           uint8_t align_mask,
                            int indexed) {
     if (!x64_guest_reg_valid(op->rd) ||
         !x64_guest_reg_valid(op->rs1) ||
@@ -279,7 +280,7 @@ static int x64_emit_alu_body(X64Emitter *e,
             /* 3-address LEA shortcut for ADD when flags are dead. */
             if (op->op == OP_ADD && !set_eflags &&
                 dst != lhs && dst != rhs) {
-                x64_emit_lea_r32_sib(e, dst, lhs, rhs, 0);
+                x64_emit_lea_r32_sib(e, dst, lhs, rhs, 0u, 0);
                 x64_commit_guest_reg(e, op->rd, dst);
                 *res_reg_out = dst;
                 return 1;
@@ -702,11 +703,9 @@ static void x64_emit_call_op(X64Emitter *e, const VM_DecodedOp *op) {
     const size_t ovf_br = x64_emit_jcc_rel32(e, X64_CC_NC); /* jae */
     x64_add_fixup(e, X64_FIXUP_TARGET_STUB, ovf_br, stub_idx);
 
-    x64_emit_mov_r32_r32(e, X64_RAX, X64_RDI);
-    x64_emit_shift_r32_imm8(e, 4u, X64_RAX, 3u);
     x64_emit_mov_r32_m32(e, X64_R8, X64_RBX,
                          (int32_t)offsetof(VCPU, call_stack_base));
-    x64_emit_add_r32_r32(e, X64_R8, X64_RAX);
+    x64_emit_lea_r32_sib(e, X64_R8, X64_R8, X64_RDI, 3u, 0);
 
     x64_emit_fast_tlb_probe(e, 7u, 1, stub_idx);
 
@@ -737,11 +736,9 @@ static void x64_emit_ret_op(X64Emitter *e, const VM_DecodedOp *op) {
     const size_t udf_br = x64_emit_jcc_rel32(e, X64_CC_NC); /* jae */
     x64_add_fixup(e, X64_FIXUP_TARGET_STUB, udf_br, stub_idx);
 
-    x64_emit_mov_r32_r32(e, X64_RAX, X64_RDI);
-    x64_emit_shift_r32_imm8(e, 4u, X64_RAX, 3u);
     x64_emit_mov_r32_m32(e, X64_R8, X64_RBX,
                          (int32_t)offsetof(VCPU, call_stack_base));
-    x64_emit_add_r32_r32(e, X64_R8, X64_RAX);
+    x64_emit_lea_r32_sib(e, X64_R8, X64_R8, X64_RDI, 3u, 0);
 
     x64_emit_fast_tlb_probe(e, 7u, 0, stub_idx);
 
@@ -773,11 +770,9 @@ static void x64_emit_push_op(X64Emitter *e, const VM_DecodedOp *op) {
     const size_t ovf_br = x64_emit_jcc_rel32(e, X64_CC_NC);
     x64_add_fixup(e, X64_FIXUP_TARGET_STUB, ovf_br, stub_idx);
 
-    x64_emit_mov_r32_r32(e, X64_RAX, X64_RDI);
-    x64_emit_shift_r32_imm8(e, 4u, X64_RAX, 2u);
     x64_emit_mov_r32_m32(e, X64_R8, X64_RBX,
                          (int32_t)offsetof(VCPU, data_stack_base));
-    x64_emit_add_r32_r32(e, X64_R8, X64_RAX);
+    x64_emit_lea_r32_sib(e, X64_R8, X64_R8, X64_RDI, 2u, 0);
 
     x64_emit_fast_tlb_probe(e, 3u, 1, stub_idx);
 
@@ -808,11 +803,9 @@ static void x64_emit_pop_op(X64Emitter *e, const VM_DecodedOp *op) {
     const size_t udf_br = x64_emit_jcc_rel32(e, X64_CC_NC);
     x64_add_fixup(e, X64_FIXUP_TARGET_STUB, udf_br, stub_idx);
 
-    x64_emit_mov_r32_r32(e, X64_RAX, X64_RSI);
-    x64_emit_shift_r32_imm8(e, 4u, X64_RAX, 2u);
     x64_emit_mov_r32_m32(e, X64_R8, X64_RBX,
                          (int32_t)offsetof(VCPU, data_stack_base));
-    x64_emit_add_r32_r32(e, X64_R8, X64_RAX);
+    x64_emit_lea_r32_sib(e, X64_R8, X64_R8, X64_RSI, 2u, 0);
 
     x64_emit_fast_tlb_probe(e, 3u, 0, stub_idx);
 

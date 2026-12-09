@@ -189,7 +189,8 @@ void x64_emit_movsx_r32_r8(X64Emitter *e, unsigned dst, unsigned src);
 void x64_emit_movsx_r32_r16(X64Emitter *e, unsigned dst, unsigned src);
 
 void x64_emit_lea_r32_disp(X64Emitter *e, unsigned dst, unsigned base, int32_t disp);
-void x64_emit_lea_r32_sib(X64Emitter *e, unsigned dst, unsigned base, unsigned index, int32_t disp);
+void x64_emit_lea_r32_sib(X64Emitter *e, unsigned dst, unsigned base,
+                          unsigned index, unsigned shift, int32_t disp);
 
 /* 32-bit ALU reg-reg and reg-imm */
 void x64_emit_add_r32_r32(X64Emitter *e, unsigned dst, unsigned src);
@@ -213,6 +214,7 @@ void x64_emit_and_r32_imm32(X64Emitter *e, unsigned dst, uint32_t imm);
 void x64_emit_or_r32_imm32(X64Emitter *e, unsigned dst, uint32_t imm);
 void x64_emit_xor_r32_imm32(X64Emitter *e, unsigned dst, uint32_t imm);
 void x64_emit_test_r32_imm32(X64Emitter *e, unsigned lhs, uint32_t imm);
+void x64_emit_test_r8_imm8(X64Emitter *e, unsigned lhs, uint8_t imm);
 
 /* Shifts & rotates (op_ext: 0=ROL, 1=ROR, 4=SHL, 5=SHR, 7=SAR) */
 void x64_emit_shift_r32_imm8(X64Emitter *e, unsigned op_ext, unsigned dst, uint8_t count);

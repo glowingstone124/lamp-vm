@@ -71,12 +71,13 @@ static void x64_emit_modrm_disp(X64Emitter *e,
     }
 }
 
-static void x64_emit_modrm_sib(X64Emitter *e,
-                               unsigned reg,
-                               unsigned base,
-                               unsigned index,
-                               int32_t disp) {
-    if (index == X64_RSP) {
+static void x64_emit_modrm_sib_scaled(X64Emitter *e,
+                                      unsigned reg,
+                                      unsigned base,
+                                      unsigned index,
+                                      unsigned shift,
+                                      int32_t disp) {
+    if (index == X64_RSP || shift > 3u) {
         e->failed = 1;
         return;
     }
@@ -90,12 +91,17 @@ static void x64_emit_modrm_sib(X64Emitter *e,
         mod = 2u;
     }
     x64_emit_u8(e, (uint8_t)((mod << 6u) | ((reg & 7u) << 3u) | 4u));
-    x64_emit_u8(e, (uint8_t)(((index & 7u) << 3u) | b7));
+    x64_emit_u8(e, (uint8_t)((shift << 6u) | ((index & 7u) << 3u) | b7));
     if (mod == 1u) {
         x64_emit_u8(e, (uint8_t)(int8_t)disp);
     } else if (mod == 2u) {
         x64_emit_u32(e, (uint32_t)disp);
     }
+}
+
+static void x64_emit_modrm_sib(X64Emitter *e, unsigned reg, unsigned base,
+                               unsigned index, int32_t disp) {
+    x64_emit_modrm_sib_scaled(e, reg, base, index, 0u, disp);
 }
 
 void x64_emit_push_r64(X64Emitter *e, unsigned r) {
@@ -304,10 +310,11 @@ void x64_emit_lea_r32_sib(X64Emitter *e,
                           unsigned dst,
                           unsigned base,
                           unsigned index,
+                          unsigned shift,
                           int32_t disp) {
     x64_emit_rex(e, 0, dst, index, base, 0);
     x64_emit_u8(e, 0x8Du);
-    x64_emit_modrm_sib(e, dst, base, index, disp);
+    x64_emit_modrm_sib_scaled(e, dst, base, index, shift, disp);
 }
 
 static void x64_emit_alu_rr(X64Emitter *e, uint8_t op, unsigned dst, unsigned src) {
@@ -424,6 +431,13 @@ void x64_emit_test_r32_imm32(X64Emitter *e, unsigned lhs, uint32_t imm) {
     x64_emit_u8(e, 0xF7u);
     x64_emit_modrm_reg(e, 0u, lhs);
     x64_emit_u32(e, imm);
+}
+
+void x64_emit_test_r8_imm8(X64Emitter *e, unsigned lhs, uint8_t imm) {
+    x64_emit_rex(e, 0, 0, 0, lhs, lhs >= 4u);
+    x64_emit_u8(e, 0xF6u);
+    x64_emit_modrm_reg(e, 0u, lhs);
+    x64_emit_u8(e, imm);
 }
 
 void x64_emit_shift_r32_imm8(X64Emitter *e,
