@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+sys.dont_write_bytecode = True
+
 from vnc_keyboard_test import ANDI, CMPI, HALT, IN, INC, JNZ, JZ, MOVI, OUT, TEXT_BASE
 
 SUBI = 0x39

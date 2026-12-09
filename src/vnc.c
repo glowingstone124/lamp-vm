@@ -384,16 +384,46 @@ static size_t vnc_set1_bytes(uint8_t key, bool down, uint8_t sequence[2]) {
     return count;
 }
 
-static int vnc_queue_key(VM *vm, uint8_t key, bool down) {
-    uint8_t sequence[2];
-    const size_t count = vnc_set1_bytes(key, down, sequence);
+static int vnc_queue_input(VM *vm, const uint8_t *bytes, size_t count, bool serial) {
     for (int attempt = 0; attempt < VNC_INPUT_RETRY_COUNT; attempt++) {
-        if (vm_ps2_kbd_enqueue_sequence_if_ready(vm, sequence, count)) return 0;
+        const int queued = serial ? vm_serial_rx_enqueue(vm, bytes[0]) :
+            vm_ps2_kbd_enqueue_sequence_if_ready(vm, bytes, count);
+        if (queued) return 0;
         if (vnc_wait_ready(vm, -1, 0, VNC_INPUT_RETRY_MS) == -1 && errno != ETIMEDOUT &&
             errno != EINTR) return -1;
     }
     VM_RUNTIME_LOG("VNC keyboard event timed out; disconnecting client\n");
     return -1;
+}
+
+/* Legacy guests use a byte stream, so releases affect local modifiers
+ * only. In this mode no PS/2 events are sent. */
+static int vnc_serial_key(VM *vm, uint32_t keysym, bool down, unsigned *control) {
+    if (keysym == 0xffe3u || keysym == 0xffe4u) {
+        const unsigned bit = 1u << (keysym - 0xffe3u);
+        *control = down ? *control | bit : *control & ~bit;
+        return 0;
+    }
+    if (!down) return 0;
+
+    uint8_t byte;
+    if (keysym >= 0x20u && keysym <= 0x7eu) {
+        byte = (uint8_t)keysym;
+        if (*control && ((byte >= 'A' && byte <= 'Z') ||
+                         (byte >= 'a' && byte <= 'z'))) {
+            byte &= 0x1fu;
+        }
+    } else {
+        switch (keysym) {
+            case 0xff08: byte = 0x7fu; break; /* Backspace */
+            case 0xff09: byte = '\t'; break; /* Tab */
+            case 0xff0d:                      /* Return */
+            case 0xff8d: byte = '\n'; break; /* Keypad Enter */
+            case 0xff1b: byte = 0x1bu; break; /* Escape */
+            default: return 0;
+        }
+    }
+    return vnc_queue_input(vm, &byte, 1, true);
 }
 
 static bool vnc_release_keys(VM *vm, bool *pressed) {
@@ -410,8 +440,8 @@ static bool vnc_release_keys(VM *vm, bool *pressed) {
     return true;
 }
 
-static int handle_client(VM *vm, int client_fd, bool *pressed,
-                         bool *pending_release) {
+static int handle_client(VM *vm, int client_fd, bool serial_keyboard,
+                         bool *pressed, bool *pending_release) {
     VncPixelFormat client_pixel_format = default_pixel_format;
 
     const char *version = "RFB 003.008\n"; //RFB
@@ -441,6 +471,7 @@ static int handle_client(VM *vm, int client_fd, bool *pressed,
 
     if (send_server_init(vm, client_fd) < 0) return -1;
 
+    unsigned serial_control = 0;
     while (1) {
         if (!vnc_release_keys(vm, pending_release) &&
             vnc_wait_ready(vm, client_fd, POLLIN, VNC_RELEASE_RETRY_MS) < 0) {
@@ -503,12 +534,19 @@ static int handle_client(VM *vm, int client_fd, bool *pressed,
                 if (r <= 0) return -1;
                 uint32_t keysym;
                 memcpy(&keysym, payload + 3, sizeof(keysym));
-                const uint8_t key = vnc_keysym_to_set1(ntohl(keysym));
+                keysym = ntohl(keysym);
                 const bool down = payload[0] != 0u;
+                if (serial_keyboard) {
+                    if (vnc_serial_key(vm, keysym, down, &serial_control) < 0) return -1;
+                    break;
+                }
+                const uint8_t key = vnc_keysym_to_set1(keysym);
                 if (!key || (!down && !pressed[key])) break;
                 if (!vnc_release_keys(vm, pending_release) ||
                     !vm_ps2_input_ready(vm)) break;
-                if (vnc_queue_key(vm, key, down) < 0) return -1;
+                uint8_t sequence[2];
+                const size_t count = vnc_set1_bytes(key, down, sequence);
+                if (vnc_queue_input(vm, sequence, count, false) < 0) return -1;
                 pressed[key] = down;
                 break;
             }
@@ -617,7 +655,14 @@ static void *vnc_main(void *arg) {
         close(server_fd);
         return NULL;
     }
+    const char *keyboard_mode = getenv("LAMP_VNC_KEYBOARD");
+    const bool serial_keyboard = keyboard_mode && strcmp(keyboard_mode, "serial") == 0;
+    if (keyboard_mode && *keyboard_mode && !serial_keyboard &&
+        strcmp(keyboard_mode, "ps2") != 0) {
+        fprintf(stderr, "Unknown LAMP_VNC_KEYBOARD value; defaulting to ps2\n");
+    }
     VM_RUNTIME_LOG("VNC server listening on 127.0.0.1:%u\n", (unsigned)ntohs(addr.sin_port));
+    VM_RUNTIME_LOG("VNC keyboard: %s\n", serial_keyboard ? "serial" : "ps2");
     bool pending_release[VNC_KEY_COUNT] = {0};
     while (1) {
         const int timeout = vnc_release_keys(vm, pending_release) ? -1 : VNC_RELEASE_RETRY_MS;
@@ -638,7 +683,7 @@ static void *vnc_main(void *arg) {
 
         bool pressed[VNC_KEY_COUNT] = {0};
         VM_RUNTIME_LOG("VNC client connected\n");
-        handle_client(vm, client_fd, pressed, pending_release);
+        handle_client(vm, client_fd, serial_keyboard, pressed, pending_release);
         close(client_fd);
         for (unsigned key = 1; key < VNC_KEY_COUNT; key++) {
             pending_release[key] |= pressed[key];

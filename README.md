@@ -200,8 +200,11 @@ use Control+Command+G on macOS or Ctrl+Alt+G elsewhere to release it.
 The CLI also exposes an unauthenticated VNC display on `127.0.0.1:5900`.
 VNC sends presses and releases for common US-layout keys to the guest's PS/2
 controller after the guest initializes it. Disconnecting releases any keys
-held by that client. Unsupported keysyms are ignored; VNC pointer input is
-not implemented. The listener is loopback-only: for remote access, use SSH
+held by that client. For older guests that expect a serial keyboard instead
+of PS/2, set `LAMP_VNC_KEYBOARD=serial` before launching. Serial mode sends
+printable ASCII, Enter, Backspace, Tab, Escape and Ctrl+A–Z on key-down only;
+it does not also send PS/2 data. Unsupported keysyms are ignored; VNC pointer
+input is not implemented. The listener is loopback-only: for remote access, use SSH
 port forwarding rather than exposing this unauthenticated service.
 Set `LAMP_VM_VNC_PORT` to override the port; `0` selects an available port
 shown when startup logging is enabled.

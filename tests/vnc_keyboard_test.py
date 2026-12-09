@@ -18,16 +18,18 @@ MOVI, IN, OUT, ANDI, JZ, INC, CMPI, JNZ, HALT = (
 )
 TEXT_BASE = 0x100000
 PS2_DATA, PS2_STATUS, SERIAL_TX, SERIAL_RX, IRQ_MASK = 0x60, 0x64, 0x01, 0x03, 0xF2
+SERIAL_STATUS = 0x02
 
 
-def guest_program(n, gate):
+def guest_program(n, gate, serial):
     """Tiny guest with interrupts masked and an 8042 data-port loop."""
     code = []
 
     def emit(op, rd=0, rs1=0, imm=0):
         code.append((op << 56) | (rd << 48) | (rs1 << 40) | imm)
 
-    for reg, address in enumerate((SERIAL_TX, PS2_STATUS, PS2_DATA, IRQ_MASK, SERIAL_RX), 8):
+    ports = (SERIAL_TX, PS2_STATUS, PS2_DATA, IRQ_MASK, SERIAL_RX, SERIAL_STATUS)
+    for reg, address in enumerate(ports, 8):
         emit(MOVI, reg, imm=address)
     emit(MOVI, 4, imm=1)
     emit(OUT, 4, 11)
@@ -47,15 +49,27 @@ def guest_program(n, gate):
         emit(JNZ, imm=serial_gate)
 
     loop = TEXT_BASE + 8 * len(code)
-    emit(IN, 4, 9)
+    ps2_failure = None
+    if serial:
+        # The guest did initialize PS/2; mixed injection is still wrong.
+        emit(IN, 4, 9)
+        emit(ANDI, 4, 4, 1)
+        ps2_failure = len(code)
+        emit(JNZ)
+    emit(IN, 4, 13 if serial else 9)
     emit(ANDI, 4, 4, 1)
     emit(JZ, imm=loop)
-    emit(IN, 4, 10)
+    emit(IN, 4, 12 if serial else 10)
     emit(OUT, 4, 8)
     emit(INC, 5)
     emit(CMPI, 5, imm=n)
     emit(JNZ, imm=loop)
     emit(HALT)
+    if ps2_failure is not None:
+        code[ps2_failure] |= TEXT_BASE + 8 * len(code)
+        emit(MOVI, 4, imm=0xff)
+        emit(OUT, 4, 8)
+        emit(HALT)
     end = TEXT_BASE + 8 * len(code)
     return struct.pack("<6I", TEXT_BASE, end - TEXT_BASE, end, 0, end, 0) + bytes().join(
         struct.pack("<Q", inst) for inst in code
@@ -95,9 +109,19 @@ def key_event(keysym, down):
     return struct.pack("!BB2xI", 4, down, keysym)
 
 
-def check(executable, image, engine, backlog=False):
+def check(executable, image, engine, backlog=False, serial=False):
     # The final F12 halts the guest with the second socket still open.
-    if backlog:
+    if serial:
+        events = [
+            (ord("A"), 1), (ord("A"), 0), (ord("X"), 0),
+            (0xFF0D, 1), (0xFF0D, 0), (0xFF08, 1), (0xFF09, 1), (0xFF1B, 1),
+            (0xFFE3, 1), (0xFFE4, 1), (0xFFE3, 0), (ord("c"), 1), (0xFFE4, 0),
+            (ord("c"), 1), (0xFF52, 1),
+            (0xFFE3, 1),  # disconnect must clear modifier state
+        ]
+        expected_first = b"A\n\x7f\t\x1b\x03c"
+        expected_disconnect = b""
+    elif backlog:
         # A controller FIFO holds 511 bytes, with four slots reserved for
         # replies. Keep its reader gated until we reconnect to force the
         # disconnect releases to be deferred rather than silently dropped.
@@ -116,9 +140,11 @@ def check(executable, image, engine, backlog=False):
         ]
         expected_first = bytes.fromhex("1e 9e e0 48 e0 c8 e0 1d")
         expected_disconnect = bytes.fromhex("e0 9d")
-    expected_last = bytes.fromhex("58")
-    image.write_bytes(guest_program(len(expected_first + expected_disconnect + expected_last), backlog))
+    expected_last = b"z" if serial else bytes.fromhex("58")
+    image.write_bytes(guest_program(len(expected_first + expected_disconnect + expected_last),
+                                    backlog, serial))
     env = dict(os.environ, LAMP_VM_LOG="1", LAMP_VM_VNC_PORT="0",
+               LAMP_VNC_KEYBOARD="serial" if serial else "ps2",
                SDL_AUDIODRIVER="dummy", SDL_VIDEODRIVER="dummy")
     with subprocess.Popen(
         [executable, "run", str(image), "--engine", engine, "--net", "null"],
@@ -174,7 +200,7 @@ def check(executable, image, engine, backlog=False):
                     expected = expected_first + expected_disconnect
                     got = from_guest(len(expected))
                     assert got == expected, (got.hex(), expected.hex())
-                client.sendall(key_event(0xFFC9, 1))
+                client.sendall(key_event(ord("z") if serial else 0xFFC9, 1))
                 got = from_guest(len(expected_last))
                 assert got == expected_last, (got.hex(), expected_last.hex())
                 assert proc.wait(timeout=3) == 0, "guest halted but VNC did not shut down"
@@ -193,4 +219,5 @@ if __name__ == "__main__":
         image = pathlib.Path(directory) / "keys.bin"
         check(executable, image, engine)
         check(executable, image, engine, backlog=True)
-    print(f"VNC ({engine}): press/release, disconnect, FIFO backpressure, and shutdown passed")
+        check(executable, image, engine, serial=True)
+    print(f"VNC ({engine}): PS/2 press/release, FIFO backpressure, legacy serial, and shutdown passed")
