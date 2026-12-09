@@ -8,5 +8,5 @@
 #define VNC_PORT 5900
 void vnc_run(VM* vm);
 
-void vnc_exit(void);
+void vnc_exit(VM *vm);
 #endif //VM_VNC_H

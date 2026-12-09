@@ -1311,7 +1311,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < vm->smp_cores; i++) {
         total_execution_times += atomic_load_explicit(&vm->cpus[i].execution_times, memory_order_relaxed);
     }
-    vnc_exit();
+    vnc_exit(vm);
     audio_host_stop(vm);
     ether_shutdown(vm);
     VM_RUNTIME_LOG("Execution complete in %lu cycles.\n",

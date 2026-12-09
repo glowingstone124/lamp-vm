@@ -531,6 +531,8 @@ struct VM{
     pthread_t timer_worker_thread;
 
     pthread_t vnc_server_thread;
+    int vnc_stop[2];
+    bool vnc_started;
 
     /* Central async IO dispatcher: io_uring on Linux, kqueue on macOS/BSD,
      * IOCP on Windows, poll-thread fallback everywhere else. Devices submit

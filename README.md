@@ -197,6 +197,15 @@ framebuffer through the debugger ABI and injects PS/2 keyboard and relative
 mouse packets through explicit input APIs. Click VGA to capture the pointer;
 use Control+Command+G on macOS or Ctrl+Alt+G elsewhere to release it.
 
+The CLI also exposes an unauthenticated VNC display on `127.0.0.1:5900`.
+VNC sends presses and releases for common US-layout keys to the guest's PS/2
+controller after the guest initializes it. Disconnecting releases any keys
+held by that client. Unsupported keysyms are ignored; VNC pointer input is
+not implemented. The listener is loopback-only: for remote access, use SSH
+port forwarding rather than exposing this unauthenticated service.
+Set `LAMP_VM_VNC_PORT` to override the port; `0` selects an available port
+shown when startup logging is enabled.
+
 Normal graphical runs do not print host lifecycle logs. Set `LAMP_VM_LOG=1` to
 show startup, device-registration, and VNC messages; errors remain visible.
 

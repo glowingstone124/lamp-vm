@@ -63,3 +63,14 @@ foreach(test_target async_test ether_nat_test)
     add_test(NAME ${test_target} COMMAND ${test_target})
     set_tests_properties(${test_target} PROPERTIES LABELS device TIMEOUT 30)
 endforeach()
+
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    foreach(engine classic jit)
+        add_test(NAME vnc_keyboard_${engine}
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/vnc_keyboard_test.py
+                        $<TARGET_FILE:lampvm> ${engine})
+        set_tests_properties(vnc_keyboard_${engine} PROPERTIES LABELS "device;vnc" TIMEOUT 30)
+    endforeach()
+endif()
