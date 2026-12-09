@@ -344,6 +344,25 @@ static int run_selftest_fetch_invalidation(VmExecutionEngine engine) {
     vm->cpus[0].ip = va;
     (void)vm_engine_execute_quantum(vm, &vm->cpus[0]);
     ok = ok && vm->cpus[0].regs[1] == 2u;
+
+    if (engine == VM_ENGINE_CACHED) {
+        /* A previously fetched page cannot supply both halves of an
+         * unaligned instruction if the next page maps elsewhere. */
+        const uint32_t tail = second_pa + VM_RAM_PAGE_SIZE - 4u;
+        store_le32(&vm->memory[l2_pa + (pte + 1u) * 4u], first_pa | perms);
+        vm_mmu_flush_tlb(vm, 0u);
+        vm->cpus[0].ip = va;
+        (void)vm_engine_execute_quantum(vm, &vm->cpus[0]);
+        for (uint32_t value = 3u; ok && value <= 4u; value++) {
+            const uint64_t split = INST(OP_MOVI, value, 0, 0, value * 10u);
+            store_le32(&vm->memory[tail], (uint32_t)split);
+            store_le32(&vm->memory[first_pa], (uint32_t)(split >> 32));
+            vm->cpus[0].ip = va + VM_RAM_PAGE_SIZE - 4u;
+            (void)vm_engine_execute_quantum(vm, &vm->cpus[0]);
+            ok = vm->cpus[0].regs[value] == value * 10u &&
+                 vm->cpus[0].ip == va + VM_RAM_PAGE_SIZE + 4u;
+        }
+    }
     vm_destroy(vm);
     return ok;
 }
