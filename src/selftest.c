@@ -2455,6 +2455,57 @@ static int run_selftest_seeded_alu(void) {
     return ok;
 }
 
+static int run_selftest_jit_dispatch_aliases(void) {
+    const uint32_t root = 0x4000u;
+    const uint32_t l2 = 0x5000u;
+    const vm_addr_t va = 0x80100000u;
+    const uint32_t pa = 0x00100000u;
+    const vm_addr_t left = va + VM_RAM_PAGE_SIZE;
+    /* Distinct executable pages with the same native dispatch index. */
+    const vm_addr_t right = left + VM_JIT_DISPATCH_ENTRIES * 8u;
+    const uint32_t n = 1031u;
+    uint64_t program[2u * VM_RAM_PAGE_SIZE / sizeof(uint64_t) + 4u] = {
+        INST(OP_MOVI, 1, 0, 0, n),
+        INST(OP_MOVI, 2, 0, 0, 29),
+        INST(OP_JMP, 0, 0, 0, left),
+        [VM_RAM_PAGE_SIZE / 8u] = INST(OP_ADDI, 2, 2, 0, 5),
+        INST(OP_JMP, 0, 0, 0, right),
+        [2u * VM_RAM_PAGE_SIZE / 8u] = INST(OP_ADDI, 2, 2, 0, 2),
+        INST(OP_SUBI, 1, 1, 0, 1),
+        INST(OP_JNZ, 0, 0, 0, left),
+        INST(OP_HALT, 0, 0, 0, 0),
+    };
+    const ProgramLayout layout = { .text_base = pa,
+                                   .text_size = sizeof(program) };
+    VM *vm = vm_create(MEM_SIZE, program, sizeof(program) / sizeof(program[0]),
+                       NULL, 0, &layout, 1);
+    if (!vm) {
+        return 0;
+    }
+    const uint32_t perms = MMU_PTE_P | MMU_PTE_W | MMU_PTE_X;
+    store_le32(&vm->memory[root + ((va >> 22u) & 0x3FFu) * 4u], l2 | perms);
+    const vm_addr_t pages[] = { va, left, right };
+    for (uint32_t i = 0u; i < 3u; i++) {
+        const uint32_t pte = (pages[i] >> VM_RAM_PAGE_SHIFT) & 0x3FFu;
+        store_le32(&vm->memory[l2 + pte * 4u], (pa + i * VM_RAM_PAGE_SIZE) | perms);
+    }
+    VCPU *cpu = &vm->cpus[0];
+    cpu->ip = va;
+    init_ivt(vm);
+    vm->mmu.root[0] = root;
+    vm->mmu.ctrl[0] = MMU_CTRL_ENABLE;
+    vm_mmu_flush_tlb(vm, 0u);
+    vm->cpu_frequency_hz = 0u;
+    int ok = vm_run_headless(vm, 3000u);
+    const uint64_t retired = atomic_load_explicit(&cpu->execution_times,
+                                                   memory_order_relaxed);
+    ok = ok && !atomic_is_vm_panicked(vm) && retired == 4u + 5u * n &&
+         cpu->regs[1] == 0u && cpu->regs[2] == 29u + 7u * n &&
+         cpu->last_ip == right + 24u && cpu->ip == right + 32u;
+    vm_destroy(vm);
+    return ok;
+}
+
 static int run_selftest_cached_fetch_invalidation(void) {
     return run_selftest_fetch_invalidation(VM_ENGINE_CACHED);
 }
@@ -2506,6 +2557,7 @@ static const VmSelftestCase selftest_cases[] = {
     CASE_FOR(VM_ENGINE_JIT, jit_code_arena),
     CASE_FOR(VM_ENGINE_JIT, ram_page_generations),
     CASE_FOR(VM_ENGINE_JIT, jit_region_control_flow),
+    CASE_FOR(VM_ENGINE_JIT, jit_dispatch_aliases),
     CASE_FOR(VM_ENGINE_JIT, jit_store_side_exit),
     CASE_FOR(VM_ENGINE_JIT, jit_bitwise_lowering),
     CASE_FOR(VM_ENGINE_JIT, jit_flag_materialization),
